@@ -1,0 +1,6 @@
+{
+  "name": "EP Inventory Portal",
+  "description": "Mobile-first clinical supply storage location intelligence platform for EP, Cath Lab, and IR.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

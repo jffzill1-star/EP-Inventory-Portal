@@ -1,0 +1,1565 @@
+import React, { useState, useMemo } from 'react';
+import {
+  MapPin,
+  CheckCircle,
+  AlertTriangle,
+  Plus,
+  Edit2,
+  Trash2,
+  Flag,
+  Package,
+  ShieldCheck,
+  ShieldAlert,
+  Receipt,
+  Truck,
+  Calendar,
+  Lock,
+  Barcode,
+  Check,
+  ChevronDown,
+  ChevronUp,
+  DollarSign,
+  SlidersHorizontal,
+  X,
+  Tag,
+  ArrowUp,
+  ArrowDown,
+  Star,
+  Layers,
+  ArrowRight,
+  ArrowRightLeft,
+  Copy,
+  Ban,
+  Activity,
+  Users,
+} from 'lucide-react';
+import {
+  Supply,
+  SupplyLocation,
+  CriticalityTier,
+  LifecycleStatus,
+} from '../../types/inventory';
+import { useInventory } from '../../context/InventoryContext';
+import {
+  getStockStatus,
+  extractGTINFromUDI,
+  mergeAliasStrings,
+} from '../../utils/inventoryLogic';
+import {
+  formatDynamicAddress,
+  getDynamicBreadcrumbTokens,
+} from '../../utils/locationFormatter';
+import { QuickSearchBar } from '../common/QuickSearchBar';
+import { AssignLocationModal } from './AssignLocationModal';
+import { SubstituteDrawer } from '../substitutes/SubstituteDrawer';
+
+interface ProductDetailViewProps {
+  catalogNo: string;
+  onBack: () => void;
+  onOpenProduct: (catalogNo: string) => void;
+  onOpenBarcodeScanner: () => void;
+  onOpenLabelScanner: () => void;
+}
+
+export const ProductDetailView: React.FC<ProductDetailViewProps> = ({
+  catalogNo,
+  onBack,
+  onOpenProduct,
+  onOpenBarcodeScanner,
+  onOpenLabelScanner,
+}) => {
+  const {
+    supplies,
+    locations,
+    substituteLinks,
+    analyticsState,
+    activeRole,
+    updateSupply,
+    setSupplyCriticality,
+    toggleSupplyRgCritical,
+    setSupplyLifecycle,
+    verifyLocation,
+    deactivateLocation,
+    setPrimaryLocation,
+    moveLocationOrder,
+    flagSupply,
+  } = useInventory();
+
+  const [detailsExpanded, setDetailsExpanded] = useState(false);
+  const [expandedSharedLocId, setExpandedSharedLocId] = useState<string | null>(null);
+  const [copiedCat, setCopiedCat] = useState(false);
+
+  const [modalOpen, setModalOpen] = useState(false);
+  const [editingLoc, setEditingLoc] = useState<SupplyLocation | null>(null);
+  const [verifySuccessId, setVerifySuccessId] = useState<string | null>(null);
+
+  const [subDrawerOpen, setSubDrawerOpen] = useState(false);
+  const [subDrawerInitialMode, setSubDrawerInitialMode] = useState<'swap' | 'lifecycle'>('swap');
+
+  const [editingProductId, setEditingProductId] = useState(false);
+  const [productIdDraft, setProductIdDraft] = useState('');
+
+  const [addingAlias, setAddingAlias] = useState(false);
+  const [newAliasDraft, setNewAliasDraft] = useState('');
+
+  const [flagModalOpen, setFlagModalOpen] = useState(false);
+  const [flagType, setFlagType] = useState<
+    | 'wrong_location'
+    | 'stock_discrepancy'
+    | 'missing_label'
+    | 'damaged'
+    | 'substitute_needed'
+    | 'other'
+  >('wrong_location');
+  const [flagNote, setFlagNote] = useState('');
+  const [flagSubmitted, setFlagSubmitted] = useState(false);
+
+  const supplyByCatalog = useMemo(() => {
+    const map = new Map<string, Supply>();
+    supplies.forEach((s) => map.set(s.catalogNo.toLowerCase(), s));
+    return map;
+  }, [supplies]);
+
+  const suppliesByAddress = useMemo(() => {
+    const map = new Map<string, Supply[]>();
+    const seenPerAddress = new Map<string, Set<string>>();
+
+    locations.forEach((loc) => {
+      if (!loc.active) return;
+      const addrKey = formatDynamicAddress(loc).toLowerCase();
+      if (!addrKey || addrKey === 'unassigned') return;
+
+      const sup = supplyByCatalog.get(loc.catalogNo.toLowerCase());
+      if (!sup) return;
+
+      let catSet = seenPerAddress.get(addrKey);
+      if (!catSet) {
+        catSet = new Set<string>();
+        seenPerAddress.set(addrKey, catSet);
+      }
+      if (!catSet.has(sup.catalogNo.toLowerCase())) {
+        catSet.add(sup.catalogNo.toLowerCase());
+        const list = map.get(addrKey) || [];
+        list.push(sup);
+        map.set(addrKey, list);
+      }
+    });
+
+    return map;
+  }, [locations, supplyByCatalog]);
+
+  const handleSelectSearchResult = (nextCatalogNo: string) => {
+    setDetailsExpanded(false);
+    setExpandedSharedLocId(null);
+    setSubDrawerOpen(false);
+    onOpenProduct(nextCatalogNo);
+  };
+
+  const supply = supplies.find(
+    (s) => s.catalogNo.toLowerCase() === catalogNo.toLowerCase()
+  );
+
+  // Compute assertive 30/60/90 expiration alert from active lots
+  const expirationAlert = useMemo(() => {
+    if (!supply) return null;
+    const lotInfo = analyticsState.lotSummaries[supply.catalogNo.trim().toUpperCase()];
+    if (!lotInfo || lotInfo.isVirtualBundleSku) return null;
+
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+
+    const activeLots = (lotInfo.lots || []).filter((l) => l.qty > 0 && l.expirationDate);
+    if (activeLots.length === 0 && !lotInfo.soonestExpiration) return null;
+
+    let soonestLot = activeLots[0];
+    let minDays = Infinity;
+    let unitsWithin30 = 0;
+    let unitsWithin60 = 0;
+    let unitsWithin90 = 0;
+    let expiredUnits = 0;
+
+    if (activeLots.length > 0) {
+      for (const l of activeLots) {
+        const expDate = new Date(`${l.expirationDate}T00:00:00`);
+        if (Number.isNaN(expDate.getTime())) continue;
+        const days = Math.round((expDate.getTime() - today.getTime()) / (1000 * 60 * 60 * 24));
+        if (days < minDays) {
+          minDays = days;
+          soonestLot = l;
+        }
+        if (days < 0) expiredUnits += l.qty;
+        else if (days <= 30) unitsWithin30 += l.qty;
+        else if (days <= 60) unitsWithin60 += l.qty;
+        else if (days <= 90) unitsWithin90 += l.qty;
+      }
+    } else if (lotInfo.soonestExpiration) {
+      const expDate = new Date(`${lotInfo.soonestExpiration}T00:00:00`);
+      if (!Number.isNaN(expDate.getTime())) {
+        minDays = Math.round((expDate.getTime() - today.getTime()) / (1000 * 60 * 60 * 24));
+      }
+      expiredUnits = lotInfo.expiredQty || 0;
+      unitsWithin30 = lotInfo.expiringWithin30DaysQty || 0;
+      unitsWithin60 = Math.max(0, (lotInfo.expiringWithin60DaysQty || 0) - unitsWithin30);
+    }
+
+    if (minDays > 90 || !Number.isFinite(minDays)) return null;
+
+    const severity: 'red' | 'amber' | 'yellow' =
+      minDays <= 30 ? 'red' : minDays <= 60 ? 'amber' : 'yellow';
+
+    const affectedUnits =
+      severity === 'red'
+        ? expiredUnits + unitsWithin30 || soonestLot?.qty || 1
+        : severity === 'amber'
+        ? unitsWithin60 || soonestLot?.qty || 1
+        : unitsWithin90 || soonestLot?.qty || 1;
+
+    return {
+      severity,
+      minDays,
+      isExpired: minDays < 0,
+      soonestDate: soonestLot?.expirationDate || lotInfo.soonestExpiration || '',
+      soonestLotNo: soonestLot?.lotNo,
+      affectedUnits,
+    };
+  }, [supply, analyticsState.lotSummaries]);
+
+  // Compute Historical & Physician Usage (#15 & #16)
+  const usageHistory = useMemo(() => {
+    if (!supply) return null;
+    const catKey = supply.catalogNo.trim().toUpperCase();
+    const pacing = analyticsState.usagePacing?.[catKey];
+
+    let rollingUsed = 0;
+    let latestTxUsedDate: string | undefined;
+    const physicianMap = new Map<string, number>();
+
+    for (const rollup of analyticsState.transactionRollups || []) {
+      const txItem = rollup.items[catKey];
+      if (txItem && txItem.used > 0) {
+        rollingUsed += txItem.used;
+        if (!latestTxUsedDate || rollup.date > latestTxUsedDate) {
+          latestTxUsedDate = rollup.date;
+        }
+      }
+      for (const cluster of rollup.physicianClusters || []) {
+        const count = cluster.catalogCounts[catKey] || 0;
+        if (count > 0 && cluster.leadPhysician) {
+          physicianMap.set(
+            cluster.leadPhysician,
+            (physicianMap.get(cluster.leadPhysician) || 0) + count
+          );
+        }
+      }
+    }
+
+    const topPhysicians = Array.from(physicianMap.entries())
+      .map(([name, count]) => ({ name, count }))
+      .sort((a, b) => b.count - a.count)
+      .slice(0, 6);
+
+    const lastDateUsed =
+      latestTxUsedDate && pacing?.lastDateUsed
+        ? latestTxUsedDate > pacing.lastDateUsed
+          ? latestTxUsedDate
+          : pacing.lastDateUsed
+        : latestTxUsedDate || pacing?.lastDateUsed || supply.lastUsedDate;
+
+    return {
+      lastDateUsed,
+      totalHistoricalUsage: pacing?.totalUsage,
+      rollingUsed,
+      recommendedPar: pacing?.recommendedPar,
+      dateFirstAdded: pacing?.dateFirstAdded,
+      topPhysicians,
+    };
+  }, [supply, analyticsState.usagePacing, analyticsState.transactionRollups]);
+
+  if (!supply) {
+    return (
+      <div className="max-w-2xl mx-auto px-4 pt-3 pb-8 space-y-4">
+        <QuickSearchBar
+          onSelectProduct={handleSelectSearchResult}
+          onOpenBarcodeScanner={onOpenBarcodeScanner}
+          onOpenLabelScanner={onOpenLabelScanner}
+        />
+
+        <div className="py-10 text-center space-y-4 bg-white rounded-3xl border border-gray-200/90 shadow-sm px-4">
+          <div className="w-16 h-16 rounded-full bg-red-50 text-red-500 mx-auto flex items-center justify-center">
+            <AlertTriangle className="w-8 h-8" />
+          </div>
+          <h2 className="text-lg font-bold text-gray-900">Product Not Found</h2>
+          <p className="text-sm text-gray-500">
+            No clinical product found with Catalog #{' '}
+            <span className="font-mono font-bold">{catalogNo}</span>.
+          </p>
+          <button
+            onClick={onBack}
+            className="px-4 py-2 bg-[#0078D4] text-white rounded-xl text-xs font-semibold"
+          >
+            Go Back
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  const activeLocations = locations.filter(
+    (l) =>
+      l.catalogNo.toLowerCase() === supply.catalogNo.toLowerCase() && l.active
+  );
+
+  const verifiedSubCount = substituteLinks.filter(
+    (l) =>
+      l.sourceCatalogNo.toLowerCase() === supply.catalogNo.toLowerCase() ||
+      (l.bidirectional &&
+        l.targetCatalogNo.toLowerCase() === supply.catalogNo.toLowerCase())
+  ).length;
+
+  const lifecycle = supply.lifecycleStatus || 'active';
+  const showSubstituteAlertBanner =
+    supply.quantityOnHand === 0 || lifecycle !== 'active';
+
+  const lotInfo = analyticsState.lotSummaries[supply.catalogNo.trim().toUpperCase()];
+
+  const aliasList = (supply.alias || '')
+    .split(/\s*\|\s*|\s*;\s*/)
+    .map((a) => a.trim())
+    .filter(Boolean);
+
+  const stock = getStockStatus(supply.quantityOnHand, supply.parLevel);
+
+  const canManageLocations =
+    activeRole === 'Inventory Coordinator' || activeRole === 'Administrator';
+  const canManageAliases = canManageLocations;
+  const canEditProductId = activeRole === 'Administrator';
+
+  const openSubstitutes = (mode: 'swap' | 'lifecycle' = 'swap') => {
+    setSubDrawerInitialMode(mode);
+    setSubDrawerOpen(true);
+  };
+
+  const handleCopyCatalogNo = () => {
+    navigator.clipboard?.writeText(supply.catalogNo);
+    setCopiedCat(true);
+    setTimeout(() => setCopiedCat(false), 1800);
+  };
+
+  const handleToggleTrunkStock = () => {
+    if (!canManageLocations) return;
+    updateSupply(supply.catalogNo, { isTrunkStock: !supply.isTrunkStock });
+  };
+
+  const handleToggleNonBillable = () => {
+    if (!canManageLocations) return;
+    updateSupply(supply.catalogNo, { nonBillable: !supply.nonBillable });
+  };
+
+  const handleVerify = (locId: string) => {
+    if (!canManageLocations) return;
+    verifyLocation(locId, activeRole);
+    setVerifySuccessId(locId);
+    setTimeout(() => setVerifySuccessId(null), 3000);
+  };
+
+  const handleOpenAddLocation = () => {
+    if (!canManageLocations) return;
+    setEditingLoc(null);
+    setModalOpen(true);
+  };
+
+  const handleOpenEditLocation = (loc: SupplyLocation) => {
+    if (!canManageLocations) return;
+    setEditingLoc(loc);
+    setModalOpen(true);
+  };
+
+  const handleSaveProductId = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!canEditProductId) return;
+    const trimmed = productIdDraft.trim();
+    const normalized = trimmed
+      ? extractGTINFromUDI(trimmed) || trimmed
+      : undefined;
+    updateSupply(supply.catalogNo, { productId: normalized });
+    setEditingProductId(false);
+  };
+
+  const handleAddAlias = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!canManageAliases) return;
+    const trimmed = newAliasDraft.trim();
+    if (!trimmed) return;
+    const merged = mergeAliasStrings(supply.alias, trimmed);
+    updateSupply(supply.catalogNo, { alias: merged });
+    setNewAliasDraft('');
+    setAddingAlias(false);
+  };
+
+  const handleRemoveAlias = (aliasToRemove: string) => {
+    if (!canManageAliases) return;
+    const remaining = aliasList.filter(
+      (a) => a.toLowerCase() !== aliasToRemove.toLowerCase()
+    );
+    updateSupply(supply.catalogNo, {
+      alias: remaining.length > 0 ? remaining.join(' | ') : undefined,
+    });
+  };
+
+  const handleFlagSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!flagNote.trim()) return;
+    flagSupply({
+      catalogNo: supply.catalogNo,
+      productName: supply.description,
+      flagType,
+      note: flagNote.trim(),
+      submittedBy: activeRole,
+    });
+    setFlagSubmitted(true);
+    setTimeout(() => {
+      setFlagSubmitted(false);
+      setFlagModalOpen(false);
+      setFlagNote('');
+    }, 1500);
+  };
+
+  return (
+    <div className="max-w-2xl mx-auto px-4 pt-3 pb-6 space-y-3.5">
+      <QuickSearchBar
+        onSelectProduct={handleSelectSearchResult}
+        onOpenBarcodeScanner={onOpenBarcodeScanner}
+        onOpenLabelScanner={onOpenLabelScanner}
+      />
+
+      <div className="bg-white rounded-3xl border border-gray-200/90 shadow-md overflow-hidden">
+        {/* NON-BILLABLE HIGH-VISIBILITY BANNER (#8) */}
+        {supply.nonBillable && (
+          <div className="px-5 py-2.5 bg-slate-900 text-white flex items-center justify-between gap-2 text-xs font-extrabold tracking-wide">
+            <span className="flex items-center gap-2">
+              <Ban className="w-4 h-4 text-amber-400 shrink-0" />
+              <span>DO NOT SCAN IN QSIGHT — NON-BILLABLE SUPPLY</span>
+            </span>
+          </div>
+        )}
+
+        {/* 1. HEADER: Static Product Name + Permanent Visible REF/CAT# (#9) + Action Buttons */}
+        <div className="p-5 sm:p-6 border-b border-gray-100">
+          <div className="flex items-start justify-between gap-3">
+            <div className="flex-1 min-w-0">
+              <h1 className="text-lg sm:text-xl font-black text-gray-900 leading-snug">
+                {supply.description}
+              </h1>
+
+              {/* Permanent REF / CAT# Row with 1-Tap Copy */}
+              <div className="flex items-center gap-2 flex-wrap mt-1.5">
+                <button
+                  type="button"
+                  onClick={handleCopyCatalogNo}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-blue-50 hover:bg-blue-100 border border-blue-200/80 text-xs font-mono font-extrabold text-[#0078D4] transition"
+                  title="Tap to copy Catalog #"
+                >
+                  <span>REF: {supply.catalogNo}</span>
+                  {copiedCat ? (
+                    <Check className="w-3.5 h-3.5 text-emerald-600" />
+                  ) : (
+                    <Copy className="w-3 h-3 opacity-70" />
+                  )}
+                </button>
+                {supply.manufacturer && (
+                  <span className="text-xs font-semibold text-gray-500">
+                    {supply.manufacturer}
+                  </span>
+                )}
+              </div>
+
+              {/* Status & Alias Badges */}
+              <div className="flex items-center gap-1.5 flex-wrap mt-2">
+                {supply.criticalityTier === 'vital' && (
+                  <span className="inline-flex items-center gap-1 text-[10px] font-extrabold uppercase px-2 py-0.5 rounded-full bg-red-100 text-red-800 border border-red-200">
+                    <ShieldAlert className="w-3 h-3" /> Case-Stopper
+                  </span>
+                )}
+                {supply.rgCritical && (
+                  <span className="inline-flex items-center gap-1 text-[10px] font-extrabold uppercase px-2 py-0.5 rounded-full bg-purple-100 text-purple-800 border border-purple-200">
+                    <Receipt className="w-3 h-3" /> RG-Critical
+                  </span>
+                )}
+                {supply.isTrunkStock && (
+                  <span className="inline-flex items-center gap-1 text-[10px] font-extrabold uppercase px-2 py-0.5 rounded-full bg-slate-200 text-slate-800 border border-slate-300">
+                    <Truck className="w-3 h-3" /> Trunk / Rep Stock
+                  </span>
+                )}
+                {aliasList.map((a, idx) => (
+                  <span
+                    key={idx}
+                    className="inline-flex items-center gap-1 text-[11px] font-semibold text-blue-800 bg-blue-50/90 border border-blue-200/70 px-2 py-0.5 rounded-full"
+                  >
+                    <Tag className="w-3 h-3 text-[#0078D4]" />
+                    {a}
+                  </span>
+                ))}
+              </div>
+            </div>
+
+            <div className="flex flex-col sm:flex-row items-end sm:items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() =>
+                  openSubstitutes(
+                    lifecycle === 'discontinued_burn_down' ||
+                      lifecycle === 'discontinued_replaced'
+                      ? 'lifecycle'
+                      : 'swap'
+                  )
+                }
+                className="px-3 py-2 rounded-xl text-[#0078D4] bg-blue-50 hover:bg-blue-100 active:scale-95 transition border border-blue-200 flex items-center gap-1.5 text-xs font-bold shadow-2xs"
+              >
+                <ArrowRightLeft className="w-3.5 h-3.5" />
+                <span>Substitutes{verifiedSubCount > 0 ? ` (${verifiedSubCount})` : ''}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setFlagModalOpen(true)}
+                className="px-3 py-2 rounded-xl text-amber-700 bg-amber-50 hover:bg-amber-100 active:scale-95 transition border border-amber-200 flex items-center gap-1.5 text-xs font-bold shadow-2xs"
+              >
+                <Flag className="w-3.5 h-3.5" />
+                <span>Flag Issue</span>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {/* ASSERTIVE 30 / 60 / 90 EXPIRATION ALERT BANNER (#1) */}
+        {expirationAlert && (
+          <div
+            className={`px-5 py-3.5 border-b-2 flex items-center justify-between gap-3 flex-wrap ${
+              expirationAlert.severity === 'red'
+                ? 'bg-red-600 text-white border-red-700'
+                : expirationAlert.severity === 'amber'
+                ? 'bg-amber-500 text-white border-amber-600'
+                : 'bg-yellow-100 text-yellow-950 border-yellow-300'
+            }`}
+          >
+            <div className="flex items-start gap-2.5 min-w-0">
+              <AlertTriangle
+                className={`w-5 h-5 shrink-0 mt-0.5 ${
+                  expirationAlert.severity === 'yellow' ? 'text-yellow-700' : 'text-white'
+                }`}
+              />
+              <div className="text-xs">
+                <p className="font-black uppercase tracking-wide">
+                  {expirationAlert.isExpired
+                    ? 'EXPIRED STOCK ON SHELF'
+                    : expirationAlert.severity === 'red'
+                    ? `EXPIRING WITHIN 30 DAYS (${expirationAlert.minDays}d left)`
+                    : expirationAlert.severity === 'amber'
+                    ? `EXPIRING WITHIN 60 DAYS (${expirationAlert.minDays}d left)`
+                    : `EXPIRING WITHIN 90 DAYS (${expirationAlert.minDays}d left)`}
+                </p>
+                <p className="font-semibold opacity-95 mt-0.5">
+                  Soonest Exp: <strong>{expirationAlert.soonestDate}</strong>
+                  {expirationAlert.soonestLotNo ? ` • Lot ${expirationAlert.soonestLotNo}` : ''}
+                  {' • '}
+                  <strong>
+                    {expirationAlert.affectedUnits} unit
+                    {expirationAlert.affectedUnits === 1 ? '' : 's'}
+                  </strong>
+                </p>
+              </div>
+            </div>
+            <span
+              className={`px-2.5 py-1 rounded-lg text-[11px] font-black uppercase shrink-0 ${
+                expirationAlert.severity === 'yellow'
+                  ? 'bg-yellow-200 text-yellow-900'
+                  : 'bg-black/20 text-white'
+              }`}
+            >
+              {expirationAlert.isExpired ? 'Pull Immediately' : 'Check FIFO'}
+            </span>
+          </div>
+        )}
+
+        {/* AUTO-SURFACING LIFECYCLE / SUBSTITUTE BANNER */}
+        {showSubstituteAlertBanner && (
+          <div
+            className={`px-5 py-3.5 border-b flex items-center justify-between gap-3 flex-wrap ${
+              lifecycle === 'discontinued_replaced'
+                ? 'bg-red-50 border-red-200 text-red-950'
+                : lifecycle === 'discontinued_burn_down'
+                ? 'bg-orange-50 border-orange-200 text-orange-950'
+                : 'bg-amber-50 border-amber-200 text-amber-950'
+            }`}
+          >
+            <div className="flex items-start gap-2.5 min-w-0">
+              <AlertTriangle
+                className={`w-5 h-5 shrink-0 mt-0.5 ${
+                  lifecycle === 'discontinued_replaced'
+                    ? 'text-red-600'
+                    : lifecycle === 'discontinued_burn_down'
+                    ? 'text-orange-600'
+                    : 'text-amber-600'
+                }`}
+              />
+              <div className="text-xs">
+                <p className="font-extrabold">
+                  {lifecycle === 'discontinued_replaced'
+                    ? 'Discontinued — Permanently Replaced'
+                    : lifecycle === 'discontinued_burn_down'
+                    ? 'Discontinued — Burn Down Remaining Stock'
+                    : lifecycle === 'backorder'
+                    ? 'Manufacturer Backorder Active'
+                    : 'Out of Stock (0 On Hand)'}
+                </p>
+                <p className="opacity-85 mt-0.5">
+                  {verifiedSubCount > 0
+                    ? `${verifiedSubCount} approved substitute${
+                        verifiedSubCount === 1 ? '' : 's'
+                      } linked.`
+                    : 'Tap Find Substitute to view in-stock spec matches or search replacements.'}
+                </p>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={() =>
+                openSubstitutes(
+                  lifecycle === 'discontinued_burn_down' ||
+                    lifecycle === 'discontinued_replaced'
+                    ? 'lifecycle'
+                    : 'swap'
+                )
+              }
+              className="px-3.5 py-2 rounded-xl bg-gray-900 hover:bg-gray-800 text-white text-xs font-bold flex items-center gap-1.5 shrink-0 shadow-xs"
+            >
+              <ArrowRightLeft className="w-3.5 h-3.5" />
+              <span>Find Substitute</span>
+            </button>
+          </div>
+        )}
+
+        {/* 2. WHERE IT IS FOUND */}
+        <div className="p-5 sm:p-6 bg-slate-50/70 border-b border-gray-100 space-y-3">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <span className="text-[11px] font-extrabold uppercase tracking-wider text-gray-500 flex items-center gap-1.5">
+              <MapPin className="w-4 h-4 text-[#0078D4]" />
+              Where It Is Found
+              {activeLocations.length > 1 && (
+                <span className="text-[11px] font-bold text-[#0078D4] bg-blue-50 px-2 py-0.5 rounded-full ml-1">
+                  {activeLocations.length}
+                </span>
+              )}
+            </span>
+
+            {canManageLocations && (
+              <button
+                type="button"
+                onClick={handleOpenAddLocation}
+                className="px-3 py-1.5 rounded-xl bg-blue-50 hover:bg-blue-100 text-[#0078D4] border border-blue-200 text-xs font-bold flex items-center gap-1 transition"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>Add Location</span>
+              </button>
+            )}
+          </div>
+
+          {activeLocations.length === 0 ? (
+            <div className="bg-amber-50/90 rounded-2xl p-4 border border-dashed border-amber-300 flex items-center justify-between gap-3 flex-wrap">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-xl bg-amber-100 text-amber-700 flex items-center justify-center shrink-0">
+                  <AlertTriangle className="w-5 h-5" />
+                </div>
+                <div>
+                  <p className="text-xs sm:text-sm font-extrabold text-amber-950">
+                    {supply.isTrunkStock
+                      ? 'Trunk / Rep Stock (No Permanent Shelf)'
+                      : 'No Location Assigned'}
+                  </p>
+                  <p className="text-[11px] text-amber-800">
+                    {supply.isTrunkStock
+                      ? 'Optional: assign a backup location if kept on-site.'
+                      : 'Not yet mapped to a cart, cabinet, or shelf.'}
+                  </p>
+                </div>
+              </div>
+
+              {canManageLocations ? (
+                <button
+                  type="button"
+                  onClick={handleOpenAddLocation}
+                  className="px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white font-bold rounded-xl text-xs shadow-xs transition flex items-center gap-1.5"
+                >
+                  <Plus className="w-4 h-4" />
+                  <span>Assign Location</span>
+                </button>
+              ) : (
+                <span className="text-[11px] font-semibold text-amber-800 flex items-center gap-1">
+                  <Lock className="w-3 h-3" /> Coordinator/Admin needed
+                </span>
+              )}
+            </div>
+          ) : (
+            <div className="space-y-2.5">
+              {activeLocations.map((loc, index) => {
+                const formattedAddress = formatDynamicAddress(loc);
+                const coLocatedSupplies =
+                  suppliesByAddress.get(formattedAddress.toLowerCase()) || [];
+                const otherSkusAtSpot = coLocatedSupplies.filter(
+                  (s) => s.catalogNo.toLowerCase() !== supply.catalogNo.toLowerCase()
+                );
+                const isHookLocation = /hook|hanger/i.test(formattedAddress);
+                const isSharedExpanded = expandedSharedLocId === loc.id;
+
+                return (
+                  <div
+                    key={loc.id}
+                    className="p-3.5 sm:p-4 rounded-2xl bg-white border border-gray-200/90 shadow-2xs space-y-2.5"
+                  >
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="flex items-start gap-3 min-w-0 flex-1">
+                        <div className="w-8 h-8 rounded-xl bg-emerald-50 text-emerald-600 flex items-center justify-center shrink-0 mt-0.5">
+                          <MapPin className="w-4 h-4" />
+                        </div>
+                        <div className="min-w-0 flex-1">
+                          {activeLocations.length > 1 && (
+                            <span className="inline-block text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded bg-blue-50 text-[#0078D4] mb-1">
+                              {index === 0
+                                ? 'Primary Storage'
+                                : `Location #${index + 1}`}
+                            </span>
+                          )}
+                          <div className="text-base sm:text-lg font-extrabold text-gray-900 leading-snug">
+                            {formattedAddress}
+                          </div>
+                        </div>
+                      </div>
+
+                      {canManageLocations && (
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => handleOpenEditLocation(loc)}
+                            className="p-2 rounded-lg text-gray-500 hover:text-[#0078D4] hover:bg-blue-50 transition"
+                            title="Edit location"
+                          >
+                            <Edit2 className="w-4 h-4" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => deactivateLocation(loc.id)}
+                            className="p-2 rounded-lg text-gray-400 hover:text-red-600 hover:bg-red-50 transition"
+                            title="Remove location"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </div>
+                      )}
+                    </div>
+
+                    {otherSkusAtSpot.length > 0 && (
+                      <div className="pl-11">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setExpandedSharedLocId(isSharedExpanded ? null : loc.id)
+                          }
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-800 border border-indigo-200/80 text-[11px] font-bold transition"
+                        >
+                          <Layers className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+                          <span>
+                            {isHookLocation ? 'Shared Hook' : 'Shared Spot'} (
+                            {coLocatedSupplies.length} SKUs) — Check behind other items
+                          </span>
+                          {isSharedExpanded ? (
+                            <ChevronUp className="w-3.5 h-3.5 text-indigo-500" />
+                          ) : (
+                            <ChevronDown className="w-3.5 h-3.5 text-indigo-500" />
+                          )}
+                        </button>
+
+                        {isSharedExpanded && (
+                          <div className="mt-2 p-2.5 rounded-xl bg-indigo-50/50 border border-indigo-100 space-y-1.5">
+                            <p className="text-[10px] font-bold uppercase tracking-wider text-indigo-700">
+                              Other SKUs Stored at This Exact Spot:
+                            </p>
+                            {otherSkusAtSpot.map((peer) => (
+                              <button
+                                key={peer.catalogNo}
+                                type="button"
+                                onClick={() => handleSelectSearchResult(peer.catalogNo)}
+                                className="w-full text-left px-2.5 py-1.5 rounded-lg bg-white hover:bg-blue-50 border border-indigo-100 flex items-center justify-between gap-2 text-xs transition"
+                              >
+                                <div className="min-w-0 truncate">
+                                  <span className="font-mono font-bold text-[#0078D4] mr-1.5">
+                                    {peer.catalogNo}
+                                  </span>
+                                  <span className="text-gray-800 font-medium">
+                                    {peer.description}
+                                  </span>
+                                </div>
+                                <ArrowRight className="w-3.5 h-3.5 text-gray-400 shrink-0" />
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        {/* 3. QUANTITY ON HAND */}
+        <div className="p-5 sm:p-6 flex items-center justify-between gap-4">
+          <div>
+            <span className="text-[11px] font-extrabold uppercase tracking-wider text-gray-500 flex items-center gap-1.5">
+              <Package className="w-4 h-4 text-[#0078D4]" />
+              Quantity On Hand
+            </span>
+            <div className="flex items-baseline gap-2.5 mt-1">
+              <span className="text-3xl sm:text-4xl font-black text-gray-900">
+                {supply.quantityOnHand}
+              </span>
+              <span className="text-xs font-semibold text-gray-500">
+                units {supply.parLevel !== undefined ? `• Par ${supply.parLevel}` : ''}
+              </span>
+            </div>
+          </div>
+
+          <div className="text-right space-y-1">
+            <span
+              className={`inline-block text-xs font-bold px-3 py-1 rounded-full border ${stock.badgeClass}`}
+            >
+              {stock.label}
+            </span>
+            {(supply.quantityOnOrder ?? 0) > 0 && (
+              <div className="text-[11px] font-bold text-[#0078D4]">
+                On Order: {supply.quantityOnOrder}
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* 4. BOTTOM SPECIFICATIONS, USAGE & CONTROLS DROPDOWN BAR (#11) */}
+        <button
+          type="button"
+          onClick={() => setDetailsExpanded((prev) => !prev)}
+          aria-expanded={detailsExpanded}
+          className="w-full px-5 py-3.5 bg-slate-50 hover:bg-blue-50/70 border-t border-gray-200/80 flex items-center justify-between text-xs font-extrabold text-[#0078D4] transition"
+        >
+          <span className="flex items-center gap-2 uppercase tracking-wider">
+            <SlidersHorizontal className="w-4 h-4" />
+            <span>
+              {detailsExpanded
+                ? 'Hide Specifications, Usage & Controls'
+                : 'Specifications, Usage History, Lots & Controls'}
+            </span>
+          </span>
+          {detailsExpanded ? (
+            <ChevronUp className="w-4 h-4" />
+          ) : (
+            <ChevronDown className="w-4 h-4" />
+          )}
+        </button>
+
+        {/* EXPANDABLE SPECS, USAGE HISTORY & CONTROLS DRAWER */}
+        {detailsExpanded && (
+          <div className="p-5 sm:p-6 bg-slate-50 border-t border-blue-100 space-y-5 animate-in fade-in duration-150">
+            {/* HISTORICAL & PHYSICIAN USAGE CARD (#15 & #16) */}
+            {usageHistory && (
+              <div className="p-4 bg-white rounded-2xl border border-blue-200/80 space-y-3 text-xs">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <span className="font-extrabold text-gray-900 flex items-center gap-1.5">
+                    <Activity className="w-4 h-4 text-[#0078D4]" />
+                    Historical &amp; Physician Usage
+                  </span>
+                  {usageHistory.dateFirstAdded && (
+                    <span className="text-[11px] text-gray-500">
+                      First Added: <strong>{usageHistory.dateFirstAdded}</strong>
+                    </span>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-3 gap-2">
+                  <div className="p-2.5 rounded-xl bg-slate-50 border border-gray-200/70">
+                    <span className="block text-[10px] font-bold uppercase text-gray-400">
+                      Last Used
+                    </span>
+                    <span className="font-mono font-extrabold text-gray-900">
+                      {usageHistory.lastDateUsed || 'No record'}
+                    </span>
+                  </div>
+                  <div className="p-2.5 rounded-xl bg-slate-50 border border-gray-200/70">
+                    <span className="block text-[10px] font-bold uppercase text-gray-400">
+                      Total Usage
+                    </span>
+                    <span className="font-extrabold text-[#0078D4]">
+                      {usageHistory.totalHistoricalUsage !== undefined
+                        ? `${usageHistory.totalHistoricalUsage} ea`
+                        : `${usageHistory.rollingUsed} ea (recent)`}
+                    </span>
+                  </div>
+                  <div className="p-2.5 rounded-xl bg-slate-50 border border-gray-200/70">
+                    <span className="block text-[10px] font-bold uppercase text-gray-400">
+                      Rec. Par
+                    </span>
+                    <span className="font-extrabold text-gray-900">
+                      {usageHistory.recommendedPar ?? '—'}
+                    </span>
+                  </div>
+                </div>
+
+                {usageHistory.topPhysicians.length > 0 && (
+                  <div className="pt-1 border-t border-gray-100 space-y-1.5">
+                    <span className="text-[10px] font-extrabold uppercase tracking-wider text-gray-500 flex items-center gap-1">
+                      <Users className="w-3.5 h-3.5 text-[#0078D4]" />
+                      Recent Physician Usage
+                    </span>
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      {usageHistory.topPhysicians.map((doc) => (
+                        <span
+                          key={doc.name}
+                          className="px-2.5 py-1 rounded-full bg-blue-50 text-blue-900 border border-blue-200/80 font-semibold text-[11px]"
+                        >
+                          {doc.name}: <strong>{doc.count}</strong>
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Lifecycle Status Control */}
+            {canManageLocations && (
+              <div className="p-3.5 bg-white rounded-2xl border border-indigo-200/80 space-y-2.5 text-xs">
+                <div className="font-bold text-gray-800 flex items-center justify-between gap-2 flex-wrap">
+                  <span className="flex items-center gap-1.5">
+                    <ArrowRightLeft className="w-4 h-4 text-indigo-600" />
+                    Supply Lifecycle &amp; Availability Status
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => openSubstitutes('lifecycle')}
+                    className="text-[11px] font-bold text-indigo-700 hover:underline"
+                  >
+                    Manage Substitutes / Web Search →
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                  {(
+                    [
+                      { id: 'active', label: 'Active' },
+                      { id: 'backorder', label: 'Backordered' },
+                      { id: 'discontinued_burn_down', label: 'Discontinued (Burn)' },
+                      { id: 'discontinued_replaced', label: 'Discontinued (Replaced)' },
+                    ] as { id: LifecycleStatus; label: string }[]
+                  ).map((opt) => {
+                    const isSelected = lifecycle === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setSupplyLifecycle(supply.catalogNo, opt.id)}
+                        className={`p-2 rounded-xl border text-center font-bold text-[11px] transition ${
+                          isSelected
+                            ? opt.id === 'active'
+                              ? 'bg-emerald-600 text-white border-emerald-600'
+                              : opt.id === 'backorder'
+                              ? 'bg-amber-500 text-white border-amber-500'
+                              : 'bg-red-600 text-white border-red-600'
+                            : 'bg-gray-50 hover:bg-gray-100 text-gray-700 border-gray-200'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {/* Clinical Criticality, Revenue Guardian, Trunk Stock & Non-Billable Controls */}
+            {canManageLocations && (
+              <div className="p-3.5 bg-white rounded-2xl border border-blue-200/80 space-y-3 text-xs">
+                <div className="font-bold text-gray-800 flex items-center justify-between flex-wrap gap-2">
+                  <span className="flex items-center gap-1.5">
+                    <ShieldAlert className="w-4 h-4 text-red-600" />
+                    Clinical Criticality &amp; Report Flags
+                  </span>
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <button
+                      type="button"
+                      onClick={handleToggleNonBillable}
+                      className={`px-3 py-1 rounded-xl font-bold text-[11px] border transition flex items-center gap-1 ${
+                        supply.nonBillable
+                          ? 'bg-slate-900 text-amber-300 border-slate-900'
+                          : 'bg-gray-50 text-gray-700 border-gray-200 hover:bg-slate-100'
+                      }`}
+                    >
+                      <Ban className="w-3.5 h-3.5" />
+                      <span>
+                        {supply.nonBillable ? 'Non-Billable: ON' : 'Mark Non-Billable'}
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={handleToggleTrunkStock}
+                      className={`px-3 py-1 rounded-xl font-bold text-[11px] border transition flex items-center gap-1 ${
+                        supply.isTrunkStock
+                          ? 'bg-slate-800 text-white border-slate-800'
+                          : 'bg-gray-50 text-gray-700 border-gray-200 hover:bg-slate-100'
+                      }`}
+                    >
+                      <Truck className="w-3.5 h-3.5" />
+                      <span>
+                        {supply.isTrunkStock ? 'Trunk Stock: ON' : 'Tag as Trunk Stock'}
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => toggleSupplyRgCritical(supply.catalogNo)}
+                      className={`px-3 py-1 rounded-xl font-bold text-[11px] border transition flex items-center gap-1 ${
+                        supply.rgCritical
+                          ? 'bg-purple-600 text-white border-purple-600'
+                          : 'bg-gray-50 text-gray-700 border-gray-200 hover:bg-purple-50'
+                      }`}
+                    >
+                      <Receipt className="w-3.5 h-3.5" />
+                      <span>{supply.rgCritical ? 'RG-Critical: ON' : 'Mark RG-Critical'}</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-3 gap-2">
+                  {(
+                    [
+                      { id: 'vital', label: 'Case-Stopper', sub: 'No backup' },
+                      { id: 'essential', label: 'Essential', sub: 'Has backup' },
+                      { id: 'standard', label: 'Standard', sub: 'Commodity' },
+                    ] as { id: CriticalityTier; label: string; sub: string }[]
+                  ).map((tier) => {
+                    const active = (supply.criticalityTier || 'standard') === tier.id;
+                    return (
+                      <button
+                        key={tier.id}
+                        type="button"
+                        onClick={() => setSupplyCriticality(supply.catalogNo, tier.id)}
+                        className={`p-2 rounded-xl border text-left transition ${
+                          active
+                            ? tier.id === 'vital'
+                              ? 'bg-red-600 text-white border-red-600'
+                              : tier.id === 'essential'
+                              ? 'bg-amber-500 text-white border-amber-500'
+                              : 'bg-slate-800 text-white border-slate-800'
+                            : 'bg-gray-50 hover:bg-gray-100 text-gray-700 border-gray-200'
+                        }`}
+                      >
+                        <div className="font-bold text-[11px]">{tier.label}</div>
+                        <div className={`text-[10px] ${active ? 'text-white/80' : 'text-gray-400'}`}>
+                          {tier.sub}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
+              <div className="p-3 bg-white rounded-xl border border-gray-200/80">
+                <span className="block text-[10px] font-bold text-gray-400 uppercase">
+                  Catalog # (REF)
+                </span>
+                <span className="font-mono text-xs sm:text-sm font-black text-[#0078D4]">
+                  {supply.catalogNo}
+                </span>
+              </div>
+
+              <div className="p-3 bg-white rounded-xl border border-gray-200/80">
+                <span className="block text-[10px] font-bold text-gray-400 uppercase">
+                  Par Level
+                </span>
+                <span className="text-xs sm:text-sm font-extrabold text-gray-900">
+                  {supply.parLevel ?? 'Not set'}
+                </span>
+              </div>
+
+              <div className="p-3 bg-white rounded-xl border border-gray-200/80">
+                <span className="block text-[10px] font-bold text-gray-400 uppercase">
+                  Qty On Order
+                </span>
+                <span className="text-xs sm:text-sm font-extrabold text-gray-900">
+                  {supply.quantityOnOrder ?? 0}
+                </span>
+              </div>
+
+              <div className="p-3 bg-white rounded-xl border border-gray-200/80">
+                <span className="block text-[10px] font-bold text-gray-400 uppercase flex items-center gap-0.5">
+                  <DollarSign className="w-3 h-3 text-emerald-600" />
+                  Unit Cost
+                </span>
+                <span className="text-xs sm:text-sm font-extrabold text-emerald-700">
+                  {supply.unitCost !== undefined
+                    ? `$${Number(supply.unitCost).toFixed(2)}`
+                    : 'N/A'}
+                </span>
+              </div>
+
+              <div className="p-3 bg-white rounded-xl border border-gray-200/80">
+                <span className="block text-[10px] font-bold text-gray-400 uppercase">
+                  Manufacturer
+                </span>
+                <span className="text-xs font-bold text-gray-800 truncate block">
+                  {supply.manufacturer || 'N/A'}
+                </span>
+              </div>
+
+              <div className="p-3 bg-white rounded-xl border border-gray-200/80">
+                <span className="block text-[10px] font-bold text-gray-400 uppercase">
+                  Category / Dept
+                </span>
+                <span className="text-xs font-bold text-gray-800 truncate block">
+                  {supply.category || supply.department || 'General'}
+                </span>
+              </div>
+
+              {supply.epicCdm && (
+                <div className="p-3 bg-white rounded-xl border border-gray-200/80 col-span-2 sm:col-span-3">
+                  <span className="block text-[10px] font-bold text-gray-400 uppercase">
+                    Epic CDM Code
+                  </span>
+                  <span className="font-mono text-xs font-bold text-gray-800">
+                    {supply.epicCdm}
+                  </span>
+                </div>
+              )}
+            </div>
+
+            {lotInfo && lotInfo.lots.length > 0 && (
+              <div className="p-3.5 bg-white rounded-2xl border border-gray-200/80 space-y-2 text-xs">
+                <div className="font-bold text-gray-700 flex items-center justify-between">
+                  <span className="flex items-center gap-1.5">
+                    <Calendar className="w-4 h-4 text-emerald-600" />
+                    Active Lots ({lotInfo.activeLotCount})
+                  </span>
+                  <span className="text-[11px] text-gray-500">
+                    Soonest Exp: <strong>{lotInfo.soonestExpiration}</strong>
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5">
+                  {lotInfo.lots.slice(0, 6).map((l, idx) => (
+                    <div
+                      key={`${l.lotNo}-${idx}`}
+                      className="p-2 rounded-lg bg-gray-50 border border-gray-100 text-[11px]"
+                    >
+                      <div className="font-mono font-bold text-gray-800 truncate">{l.lotNo}</div>
+                      <div className="text-gray-500">
+                        Exp {l.expirationDate} • <strong>{l.qty} ea</strong>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <div className="p-3.5 bg-white rounded-2xl border border-gray-200/80 space-y-2.5 text-xs">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="flex items-center gap-1.5">
+                  <Tag className="w-4 h-4 text-[#0078D4]" />
+                  <span className="font-bold text-gray-700">Lab Aliases:</span>
+                </div>
+
+                {canManageAliases && !addingAlias && (
+                  <button
+                    type="button"
+                    onClick={() => setAddingAlias(true)}
+                    className="text-[#0078D4] hover:underline font-bold flex items-center gap-1"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>Add Alias</span>
+                  </button>
+                )}
+              </div>
+
+              {aliasList.length === 0 ? (
+                <p className="text-gray-400 italic">No lab aliases linked yet.</p>
+              ) : (
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  {aliasList.map((a, idx) => (
+                    <span
+                      key={idx}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-blue-50 text-blue-900 font-semibold border border-blue-200/80"
+                    >
+                      <span>{a}</span>
+                      {canManageAliases && (
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveAlias(a)}
+                          className="text-blue-400 hover:text-red-600 transition"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </span>
+                  ))}
+                </div>
+              )}
+
+              {canManageAliases && addingAlias && (
+                <form
+                  onSubmit={handleAddAlias}
+                  className="flex items-center gap-2 flex-wrap pt-2 border-t border-gray-100"
+                >
+                  <input
+                    type="text"
+                    autoFocus
+                    value={newAliasDraft}
+                    onChange={(e) => setNewAliasDraft(e.target.value)}
+                    placeholder="Enter common lab alias..."
+                    className="flex-1 min-w-[200px] px-3 py-1.5 bg-gray-50 border border-gray-200 rounded-lg text-xs focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#0078D4]"
+                  />
+                  <button
+                    type="submit"
+                    className="px-3 py-1.5 bg-[#0078D4] text-white font-bold rounded-lg flex items-center gap-1"
+                  >
+                    <Check className="w-3.5 h-3.5" />
+                    <span>Save Alias</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAddingAlias(false);
+                      setNewAliasDraft('');
+                    }}
+                    className="px-2.5 py-1.5 bg-gray-100 text-gray-600 font-semibold rounded-lg"
+                  >
+                    Cancel
+                  </button>
+                </form>
+              )}
+            </div>
+
+            <div className="p-3.5 bg-white rounded-2xl border border-gray-200/80 space-y-2 text-xs">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="flex items-center gap-1.5">
+                  <Barcode className="w-4 h-4 text-slate-500" />
+                  <span className="font-bold text-gray-700">UDI / GTIN (Product ID):</span>
+                  <span className="font-mono font-bold text-gray-900 bg-gray-100 px-2 py-0.5 rounded">
+                    {supply.productId || 'Not linked'}
+                  </span>
+                </div>
+
+                {canEditProductId && !editingProductId && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setProductIdDraft(supply.productId || '');
+                      setEditingProductId(true);
+                    }}
+                    className="text-[#0078D4] hover:underline font-bold"
+                  >
+                    {supply.productId ? 'Edit GTIN' : '+ Link UDI GTIN'}
+                  </button>
+                )}
+              </div>
+
+              {canEditProductId && editingProductId && (
+                <form
+                  onSubmit={handleSaveProductId}
+                  className="flex items-center gap-2 flex-wrap pt-2 border-t border-gray-100"
+                >
+                  <input
+                    type="text"
+                    autoFocus
+                    value={productIdDraft}
+                    onChange={(e) => setProductIdDraft(e.target.value)}
+                    placeholder="Scan or enter 14-digit (01) GTIN Product ID..."
+                    className="flex-1 min-w-[200px] px-3 py-1.5 bg-gray-50 border border-gray-200 rounded-lg font-mono text-xs focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#0078D4]"
+                  />
+                  <button
+                    type="submit"
+                    className="px-3 py-1.5 bg-[#0078D4] text-white font-bold rounded-lg flex items-center gap-1"
+                  >
+                    <Check className="w-3.5 h-3.5" />
+                    <span>Save GTIN</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setEditingProductId(false)}
+                    className="px-2.5 py-1.5 bg-gray-100 text-gray-600 font-semibold rounded-lg"
+                  >
+                    Cancel
+                  </button>
+                </form>
+              )}
+            </div>
+
+            {supply.notes && (
+              <div className="p-3.5 bg-white rounded-2xl text-xs text-gray-600 border border-gray-200/80">
+                <span className="font-bold text-gray-800">Clinical Notes: </span>
+                {supply.notes}
+              </div>
+            )}
+
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-bold uppercase tracking-wider text-gray-500">
+                  Location Verification &amp; Ordering Controls
+                </span>
+                {canManageLocations && (
+                  <button
+                    type="button"
+                    onClick={handleOpenAddLocation}
+                    className="text-xs font-bold text-[#0078D4] hover:text-[#106EBE] flex items-center gap-1"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>Add Another Location</span>
+                  </button>
+                )}
+              </div>
+
+              {activeLocations.length === 0 ? (
+                <p className="text-xs text-gray-500 italic">
+                  No active locations to verify or modify.
+                </p>
+              ) : (
+                <div className="space-y-2.5">
+                  {activeLocations.map((loc, index) => {
+                    const tokens = getDynamicBreadcrumbTokens(loc);
+                    const formattedAddress = formatDynamicAddress(loc);
+                    const isJustVerified = verifySuccessId === loc.id;
+                    const isFirst = index === 0;
+                    const isLast = index === activeLocations.length - 1;
+
+                    return (
+                      <div
+                        key={loc.id}
+                        className="p-4 bg-white rounded-2xl border border-gray-200/80 space-y-3"
+                      >
+                        <div className="flex items-center justify-between gap-2 flex-wrap">
+                          <span className="text-xs font-extrabold text-gray-900">
+                            {isFirst ? 'Primary: ' : `#${index + 1}: `}
+                            {formattedAddress}
+                          </span>
+                          {loc.lastVerified && (
+                            <span className="text-[11px] text-gray-500 flex items-center gap-1">
+                              <Calendar className="w-3 h-3 text-gray-400" />
+                              Verified: {new Date(loc.lastVerified).toLocaleDateString()}
+                              {loc.verifiedBy ? ` (${loc.verifiedBy})` : ''}
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          {tokens.map((t, tIdx) => (
+                            <span
+                              key={tIdx}
+                              className="text-[11px] font-semibold px-2 py-0.5 rounded-lg bg-gray-100 text-gray-700 border border-gray-200/60"
+                            >
+                              <span className="text-gray-400 font-normal mr-1">{t.label}:</span>
+                              {t.value}
+                            </span>
+                          ))}
+                        </div>
+
+                        {canManageLocations ? (
+                          <div className="pt-2 border-t border-gray-100 flex items-center justify-between gap-2 flex-wrap">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <button
+                                type="button"
+                                onClick={() => handleVerify(loc.id)}
+                                className={`px-3 py-1.5 rounded-xl text-xs font-bold transition flex items-center gap-1.5 ${
+                                  isJustVerified
+                                    ? 'bg-emerald-600 text-white'
+                                    : 'bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200'
+                                }`}
+                              >
+                                <ShieldCheck className="w-3.5 h-3.5" />
+                                <span>
+                                  {isJustVerified ? 'Verified Just Now!' : 'Verify Location'}
+                                </span>
+                              </button>
+
+                              {activeLocations.length > 1 && !isFirst && (
+                                <button
+                                  type="button"
+                                  onClick={() => setPrimaryLocation(loc.id)}
+                                  className="px-3 py-1.5 rounded-xl bg-blue-50 hover:bg-blue-100 text-[#0078D4] border border-blue-200 text-xs font-bold transition flex items-center gap-1"
+                                >
+                                  <Star className="w-3.5 h-3.5" />
+                                  <span>Make Primary</span>
+                                </button>
+                              )}
+                            </div>
+
+                            <div className="flex items-center gap-1.5">
+                              {activeLocations.length > 1 && (
+                                <div className="flex items-center gap-1 mr-0.5">
+                                  <button
+                                    type="button"
+                                    disabled={isFirst}
+                                    onClick={() => moveLocationOrder(loc.id, 'up')}
+                                    className="p-1.5 rounded-lg border border-gray-200 hover:bg-gray-50 disabled:opacity-35 text-gray-600 transition"
+                                  >
+                                    <ArrowUp className="w-3.5 h-3.5" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={isLast}
+                                    onClick={() => moveLocationOrder(loc.id, 'down')}
+                                    className="p-1.5 rounded-lg border border-gray-200 hover:bg-gray-50 disabled:opacity-35 text-gray-600 transition"
+                                  >
+                                    <ArrowDown className="w-3.5 h-3.5" />
+                                  </button>
+                                </div>
+                              )}
+
+                              <button
+                                type="button"
+                                onClick={() => handleOpenEditLocation(loc)}
+                                className="px-3 py-1.5 rounded-lg border border-gray-200 hover:bg-gray-50 text-gray-700 text-xs font-semibold transition flex items-center gap-1"
+                              >
+                                <Edit2 className="w-3.5 h-3.5 text-gray-500" />
+                                <span>Modify</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => deactivateLocation(loc.id)}
+                                className="px-3 py-1.5 rounded-lg border border-red-200 hover:bg-red-50 text-red-700 text-xs font-semibold transition flex items-center gap-1"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                                <span>Deactivate</span>
+                              </button>
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="pt-2 border-t border-gray-100 text-[11px] text-gray-400 flex items-center gap-1">
+                            <Lock className="w-3 h-3" />
+                            <span>
+                              Inventory Coordinator or Administrator required to verify or modify locations.
+                            </span>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Substitute Finder Drawer */}
+      <SubstituteDrawer
+        key={`${supply.catalogNo}-${subDrawerInitialMode}`}
+        supply={supply}
+        isOpen={subDrawerOpen}
+        initialMode={subDrawerInitialMode}
+        onClose={() => setSubDrawerOpen(false)}
+        onOpenProduct={handleSelectSearchResult}
+      />
+
+      {canManageLocations && (
+        <AssignLocationModal
+          supply={supply}
+          existingLocation={editingLoc}
+          isOpen={modalOpen}
+          onClose={() => setModalOpen(false)}
+          onSaved={() => {
+            setModalOpen(false);
+          }}
+        />
+      )}
+
+      {flagModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs p-4">
+          <div className="w-full max-w-md bg-white rounded-2xl shadow-2xl p-5 space-y-4">
+            <div className="flex items-center justify-between pb-2 border-b border-gray-100">
+              <h3 className="font-bold text-gray-900 text-sm flex items-center gap-1.5">
+                <Flag className="w-4 h-4 text-amber-600" />
+                Flag Item for Review
+              </h3>
+              <button
+                onClick={() => setFlagModalOpen(false)}
+                className="text-gray-400 hover:text-gray-600 text-sm font-bold px-2"
+              >
+                ✕
+              </button>
+            </div>
+
+            {flagSubmitted ? (
+              <div className="py-6 text-center space-y-2">
+                <CheckCircle className="w-10 h-10 text-emerald-600 mx-auto" />
+                <p className="font-bold text-gray-800 text-sm">Flag Logged Successfully</p>
+                <p className="text-xs text-gray-500">
+                  The Room Lead &amp; Coordinator have been notified.
+                </p>
+              </div>
+            ) : (
+              <form onSubmit={handleFlagSubmit} className="space-y-3">
+                <div>
+                  <label className="block text-xs font-bold text-gray-700 mb-1">
+                    Discrepancy Type
+                  </label>
+                  <select
+                    value={flagType}
+                    onChange={(e) => setFlagType(e.target.value as typeof flagType)}
+                    className="w-full px-3 py-2 bg-gray-50 border border-gray-200 rounded-xl text-xs font-medium"
+                  >
+                    <option value="wrong_location">Wrong Location Mapped</option>
+                    <option value="stock_discrepancy">
+                      Count Discrepancy (Physical vs System)
+                    </option>
+                    <option value="substitute_needed">Need Verified Substitute</option>
+                    <option value="missing_label">Missing Shelf / Bin Barcode Label</option>
+                    <option value="damaged">Damaged Sterile Packaging</option>
+                    <option value="other">Other Inquiry</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-gray-700 mb-1">
+                    Details / Observations
+                  </label>
+                  <textarea
+                    rows={3}
+                    value={flagNote}
+                    onChange={(e) => setFlagNote(e.target.value)}
+                    placeholder="Describe what is wrong or where this item was found..."
+                    className="w-full px-3 py-2 bg-gray-50 border border-gray-200 rounded-xl text-xs"
+                    required
+                  />
+                </div>
+
+                <div className="flex justify-end gap-2 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => setFlagModalOpen(false)}
+                    className="px-3 py-2 text-xs font-bold text-gray-600 hover:bg-gray-100 rounded-lg"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    className="px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white font-bold text-xs rounded-xl shadow-xs"
+                  >
+                    Submit Review Flag
+                  </button>
+                </div>
+              </form>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

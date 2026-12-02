@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="epGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0078D4"/>
+      <stop offset="100%" stop-color="#005A9E"/>
+    </linearGradient>
+    <linearGradient id="accentGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#00A3E0"/>
+      <stop offset="100%" stop-color="#0078D4"/>
+    </linearGradient>
+    <filter id="shadow" x="-10%" y="-10%" width="120%" height="120%">
+      <feDropShadow dx="0" dy="8" stdDeviation="12" flood-color="#002447" flood-opacity="0.25"/>
+    </filter>
+  </defs>
+
+  <!-- Background rounded squircle with safe padding for maskable PWA -->
+  <rect width="512" height="512" rx="108" fill="url(#epGrad)"/>
+
+  <!-- Subtle grid lines resembling clinical rack/storage shelves -->
+  <path d="M72 170 H440 M72 260 H440 M72 350 H440" stroke="#FFFFFF" stroke-opacity="0.12" stroke-width="3" stroke-dasharray="6 6"/>
+
+  <!-- Storage Locator Pin & EP Rhythm Beat -->
+  <g filter="url(#shadow)">
+    <!-- Shield / Location Beacon -->
+    <path d="M256 84 C190 84 136 138 136 204 C136 295 242 396 251 405 C254 408 258 408 261 405 C270 396 376 295 376 204 C376 138 322 84 256 84 Z" fill="#FFFFFF"/>
+    
+    <!-- Inner Accent Pin Ring -->
+    <circle cx="256" cy="196" r="74" fill="url(#accentGrad)"/>
+    
+    <!-- EP Rhythm & Medical Cross Mark -->
+    <!-- EP / EKG Rhythm Trace inside pin -->
+    <path d="M200 196 H224 L236 166 L250 226 L262 180 L274 204 L282 196 H312" fill="none" stroke="#FFFFFF" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+
+  <!-- Bottom Inventory Barcode Lines Graphic -->
+  <g fill="#FFFFFF" opacity="0.9">
+    <rect x="180" y="430" width="8" height="24" rx="2"/>
+    <rect x="196" y="430" width="4" height="24" rx="1"/>
+    <rect x="208" y="430" width="12" height="24" rx="2"/>
+    <rect x="228" y="430" width="6" height="24" rx="1.5"/>
+    <rect x="242" y="430" width="14" height="24" rx="2"/>
+    <rect x="264" y="430" width="6" height="24" rx="1.5"/>
+    <rect x="278" y="430" width="10" height="24" rx="2"/>
+    <rect x="296" y="430" width="4" height="24" rx="1"/>
+    <rect x="308" y="430" width="16" height="24" rx="2"/>
+    <rect x="332" y="430" width="6" height="24" rx="1.5"/>
+  </g>
+</svg>
