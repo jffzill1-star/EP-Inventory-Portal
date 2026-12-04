@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useRef } from 'react';
 import {
   MapPin,
   CheckCircle,
@@ -32,11 +32,11 @@ import {
   Ban,
   Activity,
   Users,
+  Archive,
 } from 'lucide-react';
 import {
   Supply,
   SupplyLocation,
-  CriticalityTier,
   LifecycleStatus,
 } from '../../types/inventory';
 import { useInventory } from '../../context/InventoryContext';
@@ -57,6 +57,8 @@ interface ProductDetailViewProps {
   catalogNo: string;
   onBack: () => void;
   onOpenProduct: (catalogNo: string) => void;
+  onSearchSubmit: (query: string) => void;
+  onFilterByPhysician: (physicianName: string) => void;
   onOpenBarcodeScanner: () => void;
   onOpenLabelScanner: () => void;
 }
@@ -65,16 +67,21 @@ export const ProductDetailView: React.FC<ProductDetailViewProps> = ({
   catalogNo,
   onBack,
   onOpenProduct,
+  onSearchSubmit,
+  onFilterByPhysician,
   onOpenBarcodeScanner,
   onOpenLabelScanner,
 }) => {
   const {
     supplies,
     locations,
+    assets,
+    areas,
     substituteLinks,
     analyticsState,
     activeRole,
     updateSupply,
+    setSupplyArchived,
     setSupplyCriticality,
     toggleSupplyRgCritical,
     setSupplyLifecycle,
@@ -102,10 +109,15 @@ export const ProductDetailView: React.FC<ProductDetailViewProps> = ({
   const [addingAlias, setAddingAlias] = useState(false);
   const [newAliasDraft, setNewAliasDraft] = useState('');
 
+  // Long-press / hover explanation banner for compact flag icons
+  const [activeIconHint, setActiveIconHint] = useState<string | null>(null);
+  const hintTimerRef = useRef<number | null>(null);
+
   const [flagModalOpen, setFlagModalOpen] = useState(false);
   const [flagType, setFlagType] = useState<
     | 'wrong_location'
     | 'stock_discrepancy'
+    | 'barcode_scan_error'
     | 'missing_label'
     | 'damaged'
     | 'substitute_needed'
@@ -119,6 +131,13 @@ export const ProductDetailView: React.FC<ProductDetailViewProps> = ({
     supplies.forEach((s) => map.set(s.catalogNo.toLowerCase(), s));
     return map;
   }, [supplies]);
+
+  const knownStorageLabels = useMemo(() => {
+    const set = new Set<string>();
+    areas.forEach((a) => set.add(a.trim().toLowerCase()));
+    assets.forEach((a) => set.add(a.asset.trim().toLowerCase()));
+    return set;
+  }, [areas, assets]);
 
   const suppliesByAddress = useMemo(() => {
     const map = new Map<string, Supply[]>();
@@ -159,7 +178,6 @@ export const ProductDetailView: React.FC<ProductDetailViewProps> = ({
     (s) => s.catalogNo.toLowerCase() === catalogNo.toLowerCase()
   );
 
-  // Compute assertive 30/60/90 expiration alert from active lots
   const expirationAlert = useMemo(() => {
     if (!supply) return null;
     const lotInfo = analyticsState.lotSummaries[supply.catalogNo.trim().toUpperCase()];
@@ -224,7 +242,6 @@ export const ProductDetailView: React.FC<ProductDetailViewProps> = ({
     };
   }, [supply, analyticsState.lotSummaries]);
 
-  // Compute Historical & Physician Usage (#15 & #16)
   const usageHistory = useMemo(() => {
     if (!supply) return null;
     const catKey = supply.catalogNo.trim().toUpperCase();
@@ -256,7 +273,7 @@ export const ProductDetailView: React.FC<ProductDetailViewProps> = ({
     const topPhysicians = Array.from(physicianMap.entries())
       .map(([name, count]) => ({ name, count }))
       .sort((a, b) => b.count - a.count)
-      .slice(0, 6);
+      .slice(0, 8);
 
     const lastDateUsed =
       latestTxUsedDate && pacing?.lastDateUsed
@@ -265,12 +282,15 @@ export const ProductDetailView: React.FC<ProductDetailViewProps> = ({
           : pacing.lastDateUsed
         : latestTxUsedDate || pacing?.lastDateUsed || supply.lastUsedDate;
 
+    const lastReceiptDate = supply.lastReceiptDate || pacing?.lastReceiptDate;
+    const dateFirstAdded = supply.dateFirstAdded || pacing?.dateFirstAdded;
+
     return {
       lastDateUsed,
+      lastReceiptDate,
       totalHistoricalUsage: pacing?.totalUsage,
       rollingUsed,
-      recommendedPar: pacing?.recommendedPar,
-      dateFirstAdded: pacing?.dateFirstAdded,
+      dateFirstAdded,
       topPhysicians,
     };
   }, [supply, analyticsState.usagePacing, analyticsState.transactionRollups]);
@@ -280,6 +300,7 @@ export const ProductDetailView: React.FC<ProductDetailViewProps> = ({
       <div className="max-w-2xl mx-auto px-4 pt-3 pb-8 space-y-4">
         <QuickSearchBar
           onSelectProduct={handleSelectSearchResult}
+          onSearchSubmit={onSearchSubmit}
           onOpenBarcodeScanner={onOpenBarcodeScanner}
           onOpenLabelScanner={onOpenLabelScanner}
         />
@@ -317,15 +338,21 @@ export const ProductDetailView: React.FC<ProductDetailViewProps> = ({
   ).length;
 
   const lifecycle = supply.lifecycleStatus || 'active';
-  const showSubstituteAlertBanner =
-    supply.quantityOnHand === 0 || lifecycle !== 'active';
-
   const lotInfo = analyticsState.lotSummaries[supply.catalogNo.trim().toUpperCase()];
 
+  // Filter out QSight storage-asset names from displayed clinical aliases
   const aliasList = (supply.alias || '')
     .split(/\s*\|\s*|\s*;\s*/)
     .map((a) => a.trim())
-    .filter(Boolean);
+    .filter((a) => {
+      if (!a) return false;
+      const lower = a.toLowerCase();
+      if (knownStorageLabels.has(lower)) return false;
+      if (/\b(cart|rack|cabinet|supply room|sterile core|outer core|overflow)\b/i.test(lower)) {
+        return false;
+      }
+      return true;
+    });
 
   const stock = getStockStatus(supply.quantityOnHand, supply.parLevel);
 
@@ -343,16 +370,6 @@ export const ProductDetailView: React.FC<ProductDetailViewProps> = ({
     navigator.clipboard?.writeText(supply.catalogNo);
     setCopiedCat(true);
     setTimeout(() => setCopiedCat(false), 1800);
-  };
-
-  const handleToggleTrunkStock = () => {
-    if (!canManageLocations) return;
-    updateSupply(supply.catalogNo, { isTrunkStock: !supply.isTrunkStock });
-  };
-
-  const handleToggleNonBillable = () => {
-    if (!canManageLocations) return;
-    updateSupply(supply.catalogNo, { nonBillable: !supply.nonBillable });
   };
 
   const handleVerify = (locId: string) => {
@@ -398,9 +415,10 @@ export const ProductDetailView: React.FC<ProductDetailViewProps> = ({
 
   const handleRemoveAlias = (aliasToRemove: string) => {
     if (!canManageAliases) return;
-    const remaining = aliasList.filter(
-      (a) => a.toLowerCase() !== aliasToRemove.toLowerCase()
-    );
+    const remaining = (supply.alias || '')
+      .split(/\s*\|\s*|\s*;\s*/)
+      .map((a) => a.trim())
+      .filter((a) => a && a.toLowerCase() !== aliasToRemove.toLowerCase());
     updateSupply(supply.catalogNo, {
       alias: remaining.length > 0 ? remaining.join(' | ') : undefined,
     });
@@ -424,16 +442,29 @@ export const ProductDetailView: React.FC<ProductDetailViewProps> = ({
     }, 1500);
   };
 
+  const startIconHintPress = (hint: string) => {
+    hintTimerRef.current = window.setTimeout(() => {
+      setActiveIconHint(hint);
+    }, 350);
+  };
+
+  const endIconHintPress = () => {
+    if (hintTimerRef.current) {
+      window.clearTimeout(hintTimerRef.current);
+      hintTimerRef.current = null;
+    }
+  };
+
   return (
     <div className="max-w-2xl mx-auto px-4 pt-3 pb-6 space-y-3.5">
       <QuickSearchBar
         onSelectProduct={handleSelectSearchResult}
+        onSearchSubmit={onSearchSubmit}
         onOpenBarcodeScanner={onOpenBarcodeScanner}
         onOpenLabelScanner={onOpenLabelScanner}
       />
 
       <div className="bg-white rounded-3xl border border-gray-200/90 shadow-md overflow-hidden">
-        {/* NON-BILLABLE HIGH-VISIBILITY BANNER (#8) */}
         {supply.nonBillable && (
           <div className="px-5 py-2.5 bg-slate-900 text-white flex items-center justify-between gap-2 text-xs font-extrabold tracking-wide">
             <span className="flex items-center gap-2">
@@ -443,7 +474,7 @@ export const ProductDetailView: React.FC<ProductDetailViewProps> = ({
           </div>
         )}
 
-        {/* 1. HEADER: Static Product Name + Permanent Visible REF/CAT# (#9) + Action Buttons */}
+        {/* 1. HEADER: Product Name + REF/CAT# + Action Buttons */}
         <div className="p-5 sm:p-6 border-b border-gray-100">
           <div className="flex items-start justify-between gap-3">
             <div className="flex-1 min-w-0">
@@ -451,7 +482,7 @@ export const ProductDetailView: React.FC<ProductDetailViewProps> = ({
                 {supply.description}
               </h1>
 
-              {/* Permanent REF / CAT# Row with 1-Tap Copy */}
+              {/* Permanent REF/CAT Row with 1-Tap Copy */}
               <div className="flex items-center gap-2 flex-wrap mt-1.5">
                 <button
                   type="button"
@@ -459,7 +490,7 @@ export const ProductDetailView: React.FC<ProductDetailViewProps> = ({
                   className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-blue-50 hover:bg-blue-100 border border-blue-200/80 text-xs font-mono font-extrabold text-[#0078D4] transition"
                   title="Tap to copy Catalog #"
                 >
-                  <span>REF: {supply.catalogNo}</span>
+                  <span>REF/CAT: {supply.catalogNo}</span>
                   {copiedCat ? (
                     <Check className="w-3.5 h-3.5 text-emerald-600" />
                   ) : (
@@ -473,8 +504,13 @@ export const ProductDetailView: React.FC<ProductDetailViewProps> = ({
                 )}
               </div>
 
-              {/* Status & Alias Badges */}
+              {/* Status Badges */}
               <div className="flex items-center gap-1.5 flex-wrap mt-2">
+                {supply.isArchived && (
+                  <span className="inline-flex items-center gap-1 text-[10px] font-extrabold uppercase px-2 py-0.5 rounded-full bg-slate-200 text-slate-800 border border-slate-300">
+                    <Archive className="w-3 h-3" /> Archived
+                  </span>
+                )}
                 {supply.criticalityTier === 'vital' && (
                   <span className="inline-flex items-center gap-1 text-[10px] font-extrabold uppercase px-2 py-0.5 rounded-full bg-red-100 text-red-800 border border-red-200">
                     <ShieldAlert className="w-3 h-3" /> Case-Stopper
@@ -490,16 +526,25 @@ export const ProductDetailView: React.FC<ProductDetailViewProps> = ({
                     <Truck className="w-3 h-3" /> Trunk / Rep Stock
                   </span>
                 )}
-                {aliasList.map((a, idx) => (
-                  <span
-                    key={idx}
-                    className="inline-flex items-center gap-1 text-[11px] font-semibold text-blue-800 bg-blue-50/90 border border-blue-200/70 px-2 py-0.5 rounded-full"
-                  >
-                    <Tag className="w-3 h-3 text-[#0078D4]" />
-                    {a}
-                  </span>
-                ))}
               </div>
+
+              {/* Labeled Clinical Aliases */}
+              {aliasList.length > 0 && (
+                <div className="mt-2 flex items-center gap-1.5 flex-wrap">
+                  <span className="text-[10px] font-extrabold uppercase tracking-wider text-gray-400">
+                    Also Known As:
+                  </span>
+                  {aliasList.map((a, idx) => (
+                    <span
+                      key={idx}
+                      className="inline-flex items-center gap-1 text-[11px] font-semibold text-blue-800 bg-blue-50/90 border border-blue-200/70 px-2 py-0.5 rounded-full"
+                    >
+                      <Tag className="w-3 h-3 text-[#0078D4]" />
+                      {a}
+                    </span>
+                  ))}
+                </div>
+              )}
             </div>
 
             <div className="flex flex-col sm:flex-row items-end sm:items-center gap-1.5 shrink-0">
@@ -531,7 +576,7 @@ export const ProductDetailView: React.FC<ProductDetailViewProps> = ({
           </div>
         </div>
 
-        {/* ASSERTIVE 30 / 60 / 90 EXPIRATION ALERT BANNER (#1) */}
+        {/* ASSERTIVE 30 / 60 / 90 EXPIRATION ALERT BANNER */}
         {expirationAlert && (
           <div
             className={`px-5 py-3.5 border-b-2 flex items-center justify-between gap-3 flex-wrap ${
@@ -581,66 +626,7 @@ export const ProductDetailView: React.FC<ProductDetailViewProps> = ({
           </div>
         )}
 
-        {/* AUTO-SURFACING LIFECYCLE / SUBSTITUTE BANNER */}
-        {showSubstituteAlertBanner && (
-          <div
-            className={`px-5 py-3.5 border-b flex items-center justify-between gap-3 flex-wrap ${
-              lifecycle === 'discontinued_replaced'
-                ? 'bg-red-50 border-red-200 text-red-950'
-                : lifecycle === 'discontinued_burn_down'
-                ? 'bg-orange-50 border-orange-200 text-orange-950'
-                : 'bg-amber-50 border-amber-200 text-amber-950'
-            }`}
-          >
-            <div className="flex items-start gap-2.5 min-w-0">
-              <AlertTriangle
-                className={`w-5 h-5 shrink-0 mt-0.5 ${
-                  lifecycle === 'discontinued_replaced'
-                    ? 'text-red-600'
-                    : lifecycle === 'discontinued_burn_down'
-                    ? 'text-orange-600'
-                    : 'text-amber-600'
-                }`}
-              />
-              <div className="text-xs">
-                <p className="font-extrabold">
-                  {lifecycle === 'discontinued_replaced'
-                    ? 'Discontinued — Permanently Replaced'
-                    : lifecycle === 'discontinued_burn_down'
-                    ? 'Discontinued — Burn Down Remaining Stock'
-                    : lifecycle === 'backorder'
-                    ? 'Manufacturer Backorder Active'
-                    : 'Out of Stock (0 On Hand)'}
-                </p>
-                <p className="opacity-85 mt-0.5">
-                  {verifiedSubCount > 0
-                    ? `${verifiedSubCount} approved substitute${
-                        verifiedSubCount === 1 ? '' : 's'
-                      } linked.`
-                    : 'Tap Find Substitute to view in-stock spec matches or search replacements.'}
-                </p>
-              </div>
-            </div>
-
-            <button
-              type="button"
-              onClick={() =>
-                openSubstitutes(
-                  lifecycle === 'discontinued_burn_down' ||
-                    lifecycle === 'discontinued_replaced'
-                    ? 'lifecycle'
-                    : 'swap'
-                )
-              }
-              className="px-3.5 py-2 rounded-xl bg-gray-900 hover:bg-gray-800 text-white text-xs font-bold flex items-center gap-1.5 shrink-0 shadow-xs"
-            >
-              <ArrowRightLeft className="w-3.5 h-3.5" />
-              <span>Find Substitute</span>
-            </button>
-          </div>
-        )}
-
-        {/* 2. WHERE IT IS FOUND */}
+        {/* 2. WHERE IT IS FOUND (Removed redundant blue + Add Location pill) */}
         <div className="p-5 sm:p-6 bg-slate-50/70 border-b border-gray-100 space-y-3">
           <div className="flex items-center justify-between gap-2 flex-wrap">
             <span className="text-[11px] font-extrabold uppercase tracking-wider text-gray-500 flex items-center gap-1.5">
@@ -652,17 +638,6 @@ export const ProductDetailView: React.FC<ProductDetailViewProps> = ({
                 </span>
               )}
             </span>
-
-            {canManageLocations && (
-              <button
-                type="button"
-                onClick={handleOpenAddLocation}
-                className="px-3 py-1.5 rounded-xl bg-blue-50 hover:bg-blue-100 text-[#0078D4] border border-blue-200 text-xs font-bold flex items-center gap-1 transition"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                <span>Add Location</span>
-              </button>
-            )}
           </div>
 
           {activeLocations.length === 0 ? (
@@ -813,7 +788,7 @@ export const ProductDetailView: React.FC<ProductDetailViewProps> = ({
           )}
         </div>
 
-        {/* 3. QUANTITY ON HAND */}
+        {/* 3. QUANTITY ON HAND (Keeps red Out of Stock pill) */}
         <div className="p-5 sm:p-6 flex items-center justify-between gap-4">
           <div>
             <span className="text-[11px] font-extrabold uppercase tracking-wider text-gray-500 flex items-center gap-1.5">
@@ -844,7 +819,7 @@ export const ProductDetailView: React.FC<ProductDetailViewProps> = ({
           </div>
         </div>
 
-        {/* 4. BOTTOM SPECIFICATIONS, USAGE & CONTROLS DROPDOWN BAR (#11) */}
+        {/* 4. BOTTOM SPECIFICATIONS, USAGE & CONTROLS DROPDOWN BAR */}
         <button
           type="button"
           onClick={() => setDetailsExpanded((prev) => !prev)}
@@ -866,217 +841,116 @@ export const ProductDetailView: React.FC<ProductDetailViewProps> = ({
           )}
         </button>
 
-        {/* EXPANDABLE SPECS, USAGE HISTORY & CONTROLS DRAWER */}
+        {/* EXPANDABLE DRAWER */}
         {detailsExpanded && (
           <div className="p-5 sm:p-6 bg-slate-50 border-t border-blue-100 space-y-5 animate-in fade-in duration-150">
-            {/* HISTORICAL & PHYSICIAN USAGE CARD (#15 & #16) */}
-            {usageHistory && (
-              <div className="p-4 bg-white rounded-2xl border border-blue-200/80 space-y-3 text-xs">
-                <div className="flex items-center justify-between gap-2 flex-wrap">
-                  <span className="font-extrabold text-gray-900 flex items-center gap-1.5">
-                    <Activity className="w-4 h-4 text-[#0078D4]" />
-                    Historical &amp; Physician Usage
-                  </span>
-                  {usageHistory.dateFirstAdded && (
-                    <span className="text-[11px] text-gray-500">
-                      First Added: <strong>{usageHistory.dateFirstAdded}</strong>
-                    </span>
-                  )}
-                </div>
-
-                <div className="grid grid-cols-3 gap-2">
-                  <div className="p-2.5 rounded-xl bg-slate-50 border border-gray-200/70">
-                    <span className="block text-[10px] font-bold uppercase text-gray-400">
-                      Last Used
-                    </span>
-                    <span className="font-mono font-extrabold text-gray-900">
-                      {usageHistory.lastDateUsed || 'No record'}
-                    </span>
-                  </div>
-                  <div className="p-2.5 rounded-xl bg-slate-50 border border-gray-200/70">
-                    <span className="block text-[10px] font-bold uppercase text-gray-400">
-                      Total Usage
-                    </span>
-                    <span className="font-extrabold text-[#0078D4]">
-                      {usageHistory.totalHistoricalUsage !== undefined
-                        ? `${usageHistory.totalHistoricalUsage} ea`
-                        : `${usageHistory.rollingUsed} ea (recent)`}
-                    </span>
-                  </div>
-                  <div className="p-2.5 rounded-xl bg-slate-50 border border-gray-200/70">
-                    <span className="block text-[10px] font-bold uppercase text-gray-400">
-                      Rec. Par
-                    </span>
-                    <span className="font-extrabold text-gray-900">
-                      {usageHistory.recommendedPar ?? '—'}
-                    </span>
-                  </div>
-                </div>
-
-                {usageHistory.topPhysicians.length > 0 && (
-                  <div className="pt-1 border-t border-gray-100 space-y-1.5">
-                    <span className="text-[10px] font-extrabold uppercase tracking-wider text-gray-500 flex items-center gap-1">
-                      <Users className="w-3.5 h-3.5 text-[#0078D4]" />
-                      Recent Physician Usage
-                    </span>
-                    <div className="flex items-center gap-1.5 flex-wrap">
-                      {usageHistory.topPhysicians.map((doc) => (
-                        <span
-                          key={doc.name}
-                          className="px-2.5 py-1 rounded-full bg-blue-50 text-blue-900 border border-blue-200/80 font-semibold text-[11px]"
-                        >
-                          {doc.name}: <strong>{doc.count}</strong>
-                        </span>
-                      ))}
-                    </div>
-                  </div>
-                )}
-              </div>
-            )}
-
-            {/* Lifecycle Status Control */}
+            {/* Compact Icon Controls: Clinical Criticality & Report Flags */}
             {canManageLocations && (
-              <div className="p-3.5 bg-white rounded-2xl border border-indigo-200/80 space-y-2.5 text-xs">
-                <div className="font-bold text-gray-800 flex items-center justify-between gap-2 flex-wrap">
-                  <span className="flex items-center gap-1.5">
-                    <ArrowRightLeft className="w-4 h-4 text-indigo-600" />
-                    Supply Lifecycle &amp; Availability Status
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => openSubstitutes('lifecycle')}
-                    className="text-[11px] font-bold text-indigo-700 hover:underline"
-                  >
-                    Manage Substitutes / Web Search →
-                  </button>
-                </div>
-
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                  {(
-                    [
-                      { id: 'active', label: 'Active' },
-                      { id: 'backorder', label: 'Backordered' },
-                      { id: 'discontinued_burn_down', label: 'Discontinued (Burn)' },
-                      { id: 'discontinued_replaced', label: 'Discontinued (Replaced)' },
-                    ] as { id: LifecycleStatus; label: string }[]
-                  ).map((opt) => {
-                    const isSelected = lifecycle === opt.id;
-                    return (
-                      <button
-                        key={opt.id}
-                        type="button"
-                        onClick={() => setSupplyLifecycle(supply.catalogNo, opt.id)}
-                        className={`p-2 rounded-xl border text-center font-bold text-[11px] transition ${
-                          isSelected
-                            ? opt.id === 'active'
-                              ? 'bg-emerald-600 text-white border-emerald-600'
-                              : opt.id === 'backorder'
-                              ? 'bg-amber-500 text-white border-amber-500'
-                              : 'bg-red-600 text-white border-red-600'
-                            : 'bg-gray-50 hover:bg-gray-100 text-gray-700 border-gray-200'
-                        }`}
-                      >
-                        {opt.label}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
-
-            {/* Clinical Criticality, Revenue Guardian, Trunk Stock & Non-Billable Controls */}
-            {canManageLocations && (
-              <div className="p-3.5 bg-white rounded-2xl border border-blue-200/80 space-y-3 text-xs">
+              <div className="p-3.5 bg-white rounded-2xl border border-blue-200/80 space-y-2.5 text-xs">
                 <div className="font-bold text-gray-800 flex items-center justify-between flex-wrap gap-2">
                   <span className="flex items-center gap-1.5">
                     <ShieldAlert className="w-4 h-4 text-red-600" />
                     Clinical Criticality &amp; Report Flags
                   </span>
-                  <div className="flex items-center gap-1.5 flex-wrap">
-                    <button
-                      type="button"
-                      onClick={handleToggleNonBillable}
-                      className={`px-3 py-1 rounded-xl font-bold text-[11px] border transition flex items-center gap-1 ${
-                        supply.nonBillable
-                          ? 'bg-slate-900 text-amber-300 border-slate-900'
-                          : 'bg-gray-50 text-gray-700 border-gray-200 hover:bg-slate-100'
-                      }`}
-                    >
-                      <Ban className="w-3.5 h-3.5" />
-                      <span>
-                        {supply.nonBillable ? 'Non-Billable: ON' : 'Mark Non-Billable'}
-                      </span>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={handleToggleTrunkStock}
-                      className={`px-3 py-1 rounded-xl font-bold text-[11px] border transition flex items-center gap-1 ${
-                        supply.isTrunkStock
-                          ? 'bg-slate-800 text-white border-slate-800'
-                          : 'bg-gray-50 text-gray-700 border-gray-200 hover:bg-slate-100'
-                      }`}
-                    >
-                      <Truck className="w-3.5 h-3.5" />
-                      <span>
-                        {supply.isTrunkStock ? 'Trunk Stock: ON' : 'Tag as Trunk Stock'}
-                      </span>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => toggleSupplyRgCritical(supply.catalogNo)}
-                      className={`px-3 py-1 rounded-xl font-bold text-[11px] border transition flex items-center gap-1 ${
-                        supply.rgCritical
-                          ? 'bg-purple-600 text-white border-purple-600'
-                          : 'bg-gray-50 text-gray-700 border-gray-200 hover:bg-purple-50'
-                      }`}
-                    >
-                      <Receipt className="w-3.5 h-3.5" />
-                      <span>{supply.rgCritical ? 'RG-Critical: ON' : 'Mark RG-Critical'}</span>
-                    </button>
-                  </div>
+                  <span className="text-[10px] text-gray-400">
+                    Hover or long-press an icon for details
+                  </span>
                 </div>
 
-                <div className="grid grid-cols-3 gap-2">
-                  {(
-                    [
-                      { id: 'vital', label: 'Case-Stopper', sub: 'No backup' },
-                      { id: 'essential', label: 'Essential', sub: 'Has backup' },
-                      { id: 'standard', label: 'Standard', sub: 'Commodity' },
-                    ] as { id: CriticalityTier; label: string; sub: string }[]
-                  ).map((tier) => {
-                    const active = (supply.criticalityTier || 'standard') === tier.id;
+                <div className="grid grid-cols-5 gap-2">
+                  {[
+                    {
+                      id: 'vital',
+                      label: 'Case-Stopper',
+                      hint: 'Case-Stopper: Vital clinical item with no immediate backup.',
+                      active: supply.criticalityTier === 'vital',
+                      activeCls: 'bg-red-600 text-white border-red-600',
+                      icon: ShieldAlert,
+                      onClick: () =>
+                        setSupplyCriticality(
+                          supply.catalogNo,
+                          supply.criticalityTier === 'vital' ? 'standard' : 'vital'
+                        ),
+                    },
+                    {
+                      id: 'rg',
+                      label: 'RG-Critical',
+                      hint: 'RG-Critical: Flagged for Revenue Guardian billing audit monitoring.',
+                      active: Boolean(supply.rgCritical),
+                      activeCls: 'bg-purple-600 text-white border-purple-600',
+                      icon: Receipt,
+                      onClick: () => toggleSupplyRgCritical(supply.catalogNo),
+                    },
+                    {
+                      id: 'trunk',
+                      label: 'Trunk Stock',
+                      hint: 'Trunk Stock: Rep-supplied or off-shelf stock excluded from stockout alerts.',
+                      active: Boolean(supply.isTrunkStock),
+                      activeCls: 'bg-slate-800 text-white border-slate-800',
+                      icon: Truck,
+                      onClick: () =>
+                        updateSupply(supply.catalogNo, { isTrunkStock: !supply.isTrunkStock }),
+                    },
+                    {
+                      id: 'nonbillable',
+                      label: 'Non-Billable',
+                      hint: 'Non-Billable: Do not scan in QSight billing.',
+                      active: Boolean(supply.nonBillable),
+                      activeCls: 'bg-slate-900 text-amber-300 border-slate-900',
+                      icon: Ban,
+                      onClick: () =>
+                        updateSupply(supply.catalogNo, { nonBillable: !supply.nonBillable }),
+                    },
+                    {
+                      id: 'archive',
+                      label: 'Archive',
+                      hint: 'Archive: Excludes item from active SKU/location metrics while keeping it searchable.',
+                      active: Boolean(supply.isArchived),
+                      activeCls: 'bg-red-600 text-white border-red-600',
+                      icon: Archive,
+                      onClick: () =>
+                        setSupplyArchived(supply.catalogNo, !supply.isArchived, 'manual_item'),
+                    },
+                  ].map((flagBtn) => {
+                    const Icon = flagBtn.icon;
                     return (
                       <button
-                        key={tier.id}
+                        key={flagBtn.id}
                         type="button"
-                        onClick={() => setSupplyCriticality(supply.catalogNo, tier.id)}
-                        className={`p-2 rounded-xl border text-left transition ${
-                          active
-                            ? tier.id === 'vital'
-                              ? 'bg-red-600 text-white border-red-600'
-                              : tier.id === 'essential'
-                              ? 'bg-amber-500 text-white border-amber-500'
-                              : 'bg-slate-800 text-white border-slate-800'
-                            : 'bg-gray-50 hover:bg-gray-100 text-gray-700 border-gray-200'
+                        title={flagBtn.hint}
+                        onMouseEnter={() => setActiveIconHint(flagBtn.hint)}
+                        onMouseLeave={() => setActiveIconHint(null)}
+                        onPointerDown={() => startIconHintPress(flagBtn.hint)}
+                        onPointerUp={endIconHintPress}
+                        onPointerCancel={endIconHintPress}
+                        onClick={flagBtn.onClick}
+                        className={`py-2.5 px-1.5 rounded-xl border flex flex-col items-center justify-center gap-1 transition ${
+                          flagBtn.active
+                            ? flagBtn.activeCls
+                            : 'bg-gray-50 hover:bg-gray-100 text-gray-600 border-gray-200'
                         }`}
                       >
-                        <div className="font-bold text-[11px]">{tier.label}</div>
-                        <div className={`text-[10px] ${active ? 'text-white/80' : 'text-gray-400'}`}>
-                          {tier.sub}
-                        </div>
+                        <Icon className="w-4 h-4" />
+                        <span className="text-[10px] font-bold truncate max-w-full">
+                          {flagBtn.label}
+                        </span>
                       </button>
                     );
                   })}
                 </div>
+
+                {activeIconHint && (
+                  <div className="p-2 rounded-lg bg-slate-900 text-white text-[11px] font-medium">
+                    {activeIconHint}
+                  </div>
+                )}
               </div>
             )}
 
             <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
               <div className="p-3 bg-white rounded-xl border border-gray-200/80">
                 <span className="block text-[10px] font-bold text-gray-400 uppercase">
-                  Catalog # (REF)
+                  Catalog # (REF/CAT)
                 </span>
                 <span className="font-mono text-xs sm:text-sm font-black text-[#0078D4]">
                   {supply.catalogNo}
@@ -1174,7 +1048,7 @@ export const ProductDetailView: React.FC<ProductDetailViewProps> = ({
               <div className="flex items-center justify-between gap-2 flex-wrap">
                 <div className="flex items-center gap-1.5">
                   <Tag className="w-4 h-4 text-[#0078D4]" />
-                  <span className="font-bold text-gray-700">Lab Aliases:</span>
+                  <span className="font-bold text-gray-700">Also Known As (Lab Aliases):</span>
                 </div>
 
                 {canManageAliases && !addingAlias && (
@@ -1309,6 +1183,7 @@ export const ProductDetailView: React.FC<ProductDetailViewProps> = ({
               </div>
             )}
 
+            {/* LOCATION VERIFICATION & ORDERING CONTROLS */}
             <div className="space-y-2.5">
               <div className="flex items-center justify-between">
                 <span className="text-[11px] font-bold uppercase tracking-wider text-gray-500">
@@ -1454,6 +1329,139 @@ export const ProductDetailView: React.FC<ProductDetailViewProps> = ({
                 </div>
               )}
             </div>
+
+            {/* SUPPLY LIFECYCLE & AVAILABILITY STATUS (Moved below Location Verification) */}
+            {canManageLocations && (
+              <div className="p-3.5 bg-white rounded-2xl border border-indigo-200/80 space-y-2.5 text-xs">
+                <div className="font-bold text-gray-800 flex items-center justify-between gap-2 flex-wrap">
+                  <span className="flex items-center gap-1.5">
+                    <ArrowRightLeft className="w-4 h-4 text-indigo-600" />
+                    Supply Lifecycle &amp; Availability Status
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => openSubstitutes('lifecycle')}
+                    className="text-[11px] font-bold text-indigo-700 hover:underline"
+                  >
+                    Manage Substitutes / Web Search →
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-3 gap-2">
+                  {(
+                    [
+                      { id: 'active', label: 'Active' },
+                      { id: 'backorder', label: 'Backordered' },
+                    ] as { id: LifecycleStatus; label: string }[]
+                  ).map((opt) => {
+                    const isSelected = !supply.isArchived && lifecycle === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => {
+                          if (supply.isArchived) {
+                            setSupplyArchived(supply.catalogNo, false, 'manual_item');
+                          }
+                          setSupplyLifecycle(supply.catalogNo, opt.id);
+                        }}
+                        className={`p-2 rounded-xl border text-center font-bold text-[11px] transition ${
+                          isSelected
+                            ? opt.id === 'active'
+                              ? 'bg-emerald-600 text-white border-emerald-600'
+                              : 'bg-amber-500 text-white border-amber-500'
+                            : 'bg-gray-50 hover:bg-gray-100 text-gray-700 border-gray-200'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setSupplyArchived(supply.catalogNo, !supply.isArchived, 'manual_item')
+                    }
+                    className={`p-2 rounded-xl border text-center font-bold text-[11px] transition flex items-center justify-center gap-1 ${
+                      supply.isArchived
+                        ? 'bg-slate-800 text-white border-slate-800'
+                        : 'bg-gray-50 hover:bg-gray-100 text-gray-700 border-gray-200'
+                    }`}
+                  >
+                    <Archive className="w-3.5 h-3.5" />
+                    <span>Archived</span>
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* HISTORICAL & PHYSICIAN USAGE (Moved below Location Verification; Last Received replaces Rec. Par) */}
+            {usageHistory && (
+              <div className="p-4 bg-white rounded-2xl border border-blue-200/80 space-y-3 text-xs">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <span className="font-extrabold text-gray-900 flex items-center gap-1.5">
+                    <Activity className="w-4 h-4 text-[#0078D4]" />
+                    Historical &amp; Physician Usage
+                  </span>
+                  {usageHistory.dateFirstAdded && (
+                    <span className="text-[11px] text-gray-500">
+                      First Added: <strong>{usageHistory.dateFirstAdded}</strong>
+                    </span>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-3 gap-2">
+                  <div className="p-2.5 rounded-xl bg-slate-50 border border-gray-200/70">
+                    <span className="block text-[10px] font-bold uppercase text-gray-400">
+                      Last Used
+                    </span>
+                    <span className="font-mono font-extrabold text-gray-900">
+                      {usageHistory.lastDateUsed || 'No record'}
+                    </span>
+                  </div>
+                  <div className="p-2.5 rounded-xl bg-slate-50 border border-gray-200/70">
+                    <span className="block text-[10px] font-bold uppercase text-gray-400">
+                      Total Usage
+                    </span>
+                    <span className="font-extrabold text-[#0078D4]">
+                      {usageHistory.totalHistoricalUsage !== undefined
+                        ? `${usageHistory.totalHistoricalUsage} ea`
+                        : `${usageHistory.rollingUsed} ea (recent)`}
+                    </span>
+                  </div>
+                  <div className="p-2.5 rounded-xl bg-slate-50 border border-gray-200/70">
+                    <span className="block text-[10px] font-bold uppercase text-gray-400">
+                      Last Received
+                    </span>
+                    <span className="font-mono font-extrabold text-gray-900">
+                      {usageHistory.lastReceiptDate || 'No record'}
+                    </span>
+                  </div>
+                </div>
+
+                {usageHistory.topPhysicians.length > 0 && (
+                  <div className="pt-1 border-t border-gray-100 space-y-1.5">
+                    <span className="text-[10px] font-extrabold uppercase tracking-wider text-gray-500 flex items-center gap-1">
+                      <Users className="w-3.5 h-3.5 text-[#0078D4]" />
+                      Recent Physician Usage (tap to view all items)
+                    </span>
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      {usageHistory.topPhysicians.map((doc) => (
+                        <button
+                          key={doc.name}
+                          type="button"
+                          onClick={() => onFilterByPhysician(doc.name)}
+                          className="px-2.5 py-1 rounded-full bg-blue-50 hover:bg-blue-100 text-blue-900 border border-blue-200/80 font-semibold text-[11px] transition"
+                        >
+                          {doc.name}: <strong>{doc.count}</strong>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         )}
       </div>
@@ -1518,6 +1526,9 @@ export const ProductDetailView: React.FC<ProductDetailViewProps> = ({
                     <option value="wrong_location">Wrong Location Mapped</option>
                     <option value="stock_discrepancy">
                       Count Discrepancy (Physical vs System)
+                    </option>
+                    <option value="barcode_scan_error">
+                      Barcode Scan Error — Scanning resolves to the wrong item
                     </option>
                     <option value="substitute_needed">Need Verified Substitute</option>
                     <option value="missing_label">Missing Shelf / Bin Barcode Label</option>

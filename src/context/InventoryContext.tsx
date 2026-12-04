@@ -9,10 +9,13 @@ import {
   UserRole,
   FlagReviewItem,
   AuditLogEntry,
+  AuditLogMeta,
+  AuditItemDiff,
   CriticalityTier,
   LifecycleStatus,
   SubstituteLink,
   AnalyticsState,
+  MonthlyUsageRollup,
   SmartFilePreview,
   SmartSyncResult,
   UsagePacingRecord,
@@ -29,6 +32,7 @@ import {
   parseAliasCSV,
   mergeAliasStrings,
   deduplicateSupplies,
+  applyAutoArchiveRule,
   normalizeCatalogBase,
   guessDepartment,
   exportSuppliesToCSV,
@@ -41,8 +45,17 @@ import {
   parseLotExpirationCSV,
   parseTransactionDetailCSV,
   parseUsagePacingCSV,
+  extractDateSpanFromCSV,
   getTodayDateString,
 } from '../utils/qsightAnalyticsParsers';
+import {
+  buildCompressedFirestorePayload,
+  parseCompressedFirestorePayload,
+} from '../utils/compression';
+import {
+  archiveMonthlyTransactionsToCloud,
+  ArchivedTxRow,
+} from '../utils/cloudArchive';
 
 export type HierarchyCategory = 'areas' | 'sections' | 'storageTypes';
 
@@ -64,6 +77,7 @@ const EMPTY_ANALYTICS_STATE: AnalyticsState = {
   snapshots: [],
   lotSummaries: {},
   transactionRollups: [],
+  monthlyUsageRollups: {},
   seenTxFingerprints: [],
   usagePacing: {},
   failedScans: [],
@@ -89,6 +103,25 @@ interface InventoryContextType {
   cloudConnected: boolean;
   quickAdjustQuantity: (catalogNo: string, delta: number) => void;
   updateSupply: (catalogNo: string, updates: Partial<Supply>) => void;
+  setSupplyArchived: (
+    catalogNo: string,
+    archived: boolean,
+    reason?: 'auto_365d_inactive' | 'manual_batch' | 'manual_item'
+  ) => void;
+  batchUpdateSupplies: (
+    catalogNos: string[],
+    action:
+      | 'archive'
+      | 'unarchive'
+      | 'set_trunk_stock'
+      | 'clear_trunk_stock'
+      | 'set_research'
+      | 'clear_research'
+      | 'set_non_billable'
+      | 'clear_non_billable'
+      | 'set_no_location'
+  ) => number;
+  runAutoArchiveSweep: () => number;
   reassignGtin: (
     targetCatalogNo: string,
     rawGtinInput: string,
@@ -155,9 +188,13 @@ interface InventoryContextType {
   resetToDefaults: () => void;
   importCSV: (
     csvText: string,
-    mode: 'replace' | 'merge'
+    mode: 'replace' | 'merge',
+    fileName?: string
   ) => { added: number; updated: number; errors: string[] };
-  importAliasesCSV: (csvText: string) => {
+  importAliasesCSV: (
+    csvText: string,
+    fileName?: string
+  ) => {
     matchedAndUpdated: number;
     createdNewItems: number;
     skippedRows: string[];
@@ -373,6 +410,8 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   useEffect(() => {
     let unsubscribeMaster: (() => void) | null = null;
     let unsubscribeAnalytics: (() => void) | null = null;
+    let unsubscribeMonthlyUsage: (() => void) | null = null;
+    let unsubscribeFingerprints: (() => void) | null = null;
     let unsubscribeUsagePacing: (() => void) | null = null;
     let isCancelled = false;
 
@@ -380,6 +419,8 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       if (isFirebaseConfigured && db) {
         const masterDocRef = doc(db, 'portalState', 'master');
         const analyticsDocRef = doc(db, 'portalState', 'analytics');
+        const monthlyUsageDocRef = doc(db, 'portalState', 'monthlyUsage');
+        const fingerprintsDocRef = doc(db, 'portalState', 'txFingerprints');
         const usagePacingDocRef = doc(db, 'portalState', 'usagePacing');
 
         try {
@@ -461,7 +502,7 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
           unsubscribeAnalytics = onSnapshot(
             analyticsDocRef,
-            (docSnap) => {
+            async (docSnap) => {
               analyticsHydratedRef.current = true;
               if (!docSnap.exists()) return;
               const data = docSnap.data();
@@ -469,31 +510,39 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
                 return;
               }
 
-              let parsedCore: Partial<AnalyticsState> = data;
-              if (typeof data.payloadJson === 'string') {
-                try {
-                  parsedCore = JSON.parse(data.payloadJson);
-                } catch {
-                  parsedCore = {};
-                }
-              }
+              const parsedCore =
+                (await parseCompressedFirestorePayload<Partial<AnalyticsState>>(data)) ||
+                (data as Partial<AnalyticsState>);
+
+              if (isCancelled) return;
 
               skipNextAnalyticsWriteRef.current = true;
               setAnalyticsState((prev) => ({
                 ...prev,
-                snapshots: Array.isArray(parsedCore.snapshots) ? parsedCore.snapshots : [],
-                lotSummaries: parsedCore.lotSummaries || {},
-                lotLastSyncedAt: parsedCore.lotLastSyncedAt,
+                snapshots: Array.isArray(parsedCore.snapshots) ? parsedCore.snapshots : prev.snapshots,
+                lotSummaries: parsedCore.lotSummaries || prev.lotSummaries,
+                lotLastSyncedAt: parsedCore.lotLastSyncedAt || prev.lotLastSyncedAt,
                 transactionRollups: Array.isArray(parsedCore.transactionRollups)
                   ? parsedCore.transactionRollups
-                  : [],
-                seenTxFingerprints: Array.isArray(parsedCore.seenTxFingerprints)
-                  ? parsedCore.seenTxFingerprints
-                  : [],
-                txLastSyncedAt: parsedCore.txLastSyncedAt,
-                failedScans: Array.isArray(parsedCore.failedScans) ? parsedCore.failedScans : [],
-                epHubMetadata: parsedCore.epHubMetadata || {},
-                updatedAt: data.updatedAt || parsedCore.updatedAt,
+                  : prev.transactionRollups,
+                monthlyUsageRollups:
+                  parsedCore.monthlyUsageRollups &&
+                  Object.keys(parsedCore.monthlyUsageRollups).length > 0 &&
+                  Object.keys(prev.monthlyUsageRollups || {}).length === 0
+                    ? parsedCore.monthlyUsageRollups
+                    : prev.monthlyUsageRollups,
+                seenTxFingerprints:
+                  Array.isArray(parsedCore.seenTxFingerprints) &&
+                  parsedCore.seenTxFingerprints.length > 0 &&
+                  prev.seenTxFingerprints.length === 0
+                    ? parsedCore.seenTxFingerprints
+                    : prev.seenTxFingerprints,
+                txLastSyncedAt: parsedCore.txLastSyncedAt || prev.txLastSyncedAt,
+                failedScans: Array.isArray(parsedCore.failedScans)
+                  ? parsedCore.failedScans
+                  : prev.failedScans,
+                epHubMetadata: parsedCore.epHubMetadata || prev.epHubMetadata,
+                updatedAt: (data.updatedAt as string) || parsedCore.updatedAt,
               }));
             },
             (err) => {
@@ -502,29 +551,65 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             }
           );
 
-          unsubscribeUsagePacing = onSnapshot(
-            usagePacingDocRef,
-            (docSnap) => {
+          unsubscribeMonthlyUsage = onSnapshot(
+            monthlyUsageDocRef,
+            async (docSnap) => {
               if (!docSnap.exists()) return;
               const data = docSnap.data();
-              if (data.updatedByClient === clientInstanceIdRef.current) {
-                return;
-              }
+              if (data.updatedByClient === clientInstanceIdRef.current) return;
 
-              let parsedPacing: Record<string, UsagePacingRecord> = {};
-              if (typeof data.payloadJson === 'string') {
-                try {
-                  parsedPacing = JSON.parse(data.payloadJson);
-                } catch {
-                  parsedPacing = {};
-                }
-              }
+              const parsedMonthly =
+                await parseCompressedFirestorePayload<Record<string, MonthlyUsageRollup>>(data);
+              if (isCancelled || !parsedMonthly) return;
+
+              skipNextAnalyticsWriteRef.current = true;
+              setAnalyticsState((prev) => ({
+                ...prev,
+                monthlyUsageRollups: parsedMonthly,
+              }));
+            },
+            (err) => {
+              console.warn('Firestore monthlyUsage listener error:', err);
+            }
+          );
+
+          unsubscribeFingerprints = onSnapshot(
+            fingerprintsDocRef,
+            async (docSnap) => {
+              if (!docSnap.exists()) return;
+              const data = docSnap.data();
+              if (data.updatedByClient === clientInstanceIdRef.current) return;
+
+              const parsedFps = await parseCompressedFirestorePayload<string[]>(data);
+              if (isCancelled || !Array.isArray(parsedFps)) return;
+
+              skipNextAnalyticsWriteRef.current = true;
+              setAnalyticsState((prev) => ({
+                ...prev,
+                seenTxFingerprints: parsedFps,
+              }));
+            },
+            (err) => {
+              console.warn('Firestore txFingerprints listener error:', err);
+            }
+          );
+
+          unsubscribeUsagePacing = onSnapshot(
+            usagePacingDocRef,
+            async (docSnap) => {
+              if (!docSnap.exists()) return;
+              const data = docSnap.data();
+              if (data.updatedByClient === clientInstanceIdRef.current) return;
+
+              const parsedPacing =
+                await parseCompressedFirestorePayload<Record<string, UsagePacingRecord>>(data);
+              if (isCancelled || !parsedPacing) return;
 
               skipNextAnalyticsWriteRef.current = true;
               setAnalyticsState((prev) => ({
                 ...prev,
                 usagePacing: parsedPacing,
-                usagePacingLastSyncedAt: data.updatedAt,
+                usagePacingLastSyncedAt: data.updatedAt as string | undefined,
               }));
             },
             (err) => {
@@ -584,6 +669,8 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       isCancelled = true;
       if (unsubscribeMaster) unsubscribeMaster();
       if (unsubscribeAnalytics) unsubscribeAnalytics();
+      if (unsubscribeMonthlyUsage) unsubscribeMonthlyUsage();
+      if (unsubscribeFingerprints) unsubscribeFingerprints();
       if (unsubscribeUsagePacing) unsubscribeUsagePacing();
     };
   }, []);
@@ -664,9 +751,10 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   useEffect(() => {
     try {
-      localStorage.setItem(STORAGE_KEYS.ANALYTICS, JSON.stringify(analyticsState));
+      const { seenTxFingerprints: _omitFps, ...localSlimAnalytics } = analyticsState;
+      localStorage.setItem(STORAGE_KEYS.ANALYTICS, JSON.stringify(localSlimAnalytics));
     } catch (e) {
-      console.warn('Local analytics storage error', e);
+      console.warn('Local analytics storage skipped (quota):', e);
     }
 
     if (!analyticsHydratedRef.current) return;
@@ -678,34 +766,68 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     const timer = window.setTimeout(async () => {
       if (isFirebaseConfigured && db) {
         const now = new Date().toISOString();
-        const { usagePacing, usagePacingLastSyncedAt, ...coreAnalytics } = analyticsState;
+        const clientId = clientInstanceIdRef.current;
+        const {
+          usagePacing,
+          usagePacingLastSyncedAt,
+          monthlyUsageRollups,
+          seenTxFingerprints,
+          ...coreAnalytics
+        } = analyticsState;
 
         try {
-          await setDoc(doc(db, 'portalState', 'analytics'), {
-            payloadJson: JSON.stringify(coreAnalytics),
-            updatedAt: now,
-            updatedByClient: clientInstanceIdRef.current,
-          });
+          const writes: Promise<void>[] = [];
+
+          writes.push(
+            buildCompressedFirestorePayload(coreAnalytics, now, clientId).then((payload) =>
+              setDoc(doc(db!, 'portalState', 'analytics'), payload)
+            )
+          );
+
+          if (monthlyUsageRollups && Object.keys(monthlyUsageRollups).length > 0) {
+            writes.push(
+              buildCompressedFirestorePayload(monthlyUsageRollups, now, clientId).then((payload) =>
+                setDoc(doc(db!, 'portalState', 'monthlyUsage'), payload)
+              )
+            );
+          }
+
+          if (Array.isArray(seenTxFingerprints) && seenTxFingerprints.length > 0) {
+            writes.push(
+              buildCompressedFirestorePayload(seenTxFingerprints, now, clientId).then((payload) =>
+                setDoc(doc(db!, 'portalState', 'txFingerprints'), payload)
+              )
+            );
+          }
 
           if (usagePacing && Object.keys(usagePacing).length > 0) {
-            await setDoc(doc(db, 'portalState', 'usagePacing'), {
-              payloadJson: JSON.stringify(usagePacing),
-              updatedAt: usagePacingLastSyncedAt || now,
-              updatedByClient: clientInstanceIdRef.current,
-            });
+            writes.push(
+              buildCompressedFirestorePayload(
+                usagePacing,
+                usagePacingLastSyncedAt || now,
+                clientId
+              ).then((payload) => setDoc(doc(db!, 'portalState', 'usagePacing'), payload))
+            );
           }
+
+          await Promise.all(writes);
         } catch (err) {
-          console.error('Failed to write analytics to Firestore:', err);
+          console.error('Failed to write compressed analytics to Firestore:', err);
         }
       }
-    }, 300);
+    }, 350);
 
     return () => window.clearTimeout(timer);
   }, [analyticsState]);
 
   const actorLabel = user?.displayName || user?.email || activeRole;
 
-  const logAction = (action: string, details: string, catalogNo?: string) => {
+  const logAction = (
+    action: string,
+    details: string,
+    catalogNo?: string,
+    meta?: AuditLogMeta
+  ) => {
     const newLog: AuditLogEntry = {
       id: `log-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
       timestamp: new Date().toISOString(),
@@ -713,6 +835,7 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       userRole: activeRole,
       details: user ? `${details} (${actorLabel})` : details,
       catalogNo,
+      meta,
     };
     setAuditLogs((prev) => [newLog, ...prev.slice(0, 99)]);
   };
@@ -746,6 +869,198 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     logAction('Supply Updated', `Updated product details for ${catalogNo}`, catalogNo);
   };
 
+  const setSupplyArchived = (
+    catalogNo: string,
+    archived: boolean,
+    reason: 'auto_365d_inactive' | 'manual_batch' | 'manual_item' = 'manual_item'
+  ) => {
+    const nowIso = new Date().toISOString();
+    setSupplies((prev) =>
+      prev.map((s) =>
+        s.catalogNo.toLowerCase() === catalogNo.toLowerCase()
+          ? {
+              ...s,
+              isArchived: archived,
+              archivedReason: archived ? reason : undefined,
+              archivedAt: archived ? nowIso : undefined,
+            }
+          : s
+      )
+    );
+    logAction(
+      archived ? 'Item Archived' : 'Item Restored',
+      `${archived ? 'Archived' : 'Restored'} ${catalogNo}`,
+      catalogNo
+    );
+  };
+
+  const batchUpdateSupplies = (
+    catalogNos: string[],
+    action:
+      | 'archive'
+      | 'unarchive'
+      | 'set_trunk_stock'
+      | 'clear_trunk_stock'
+      | 'set_research'
+      | 'clear_research'
+      | 'set_non_billable'
+      | 'clear_non_billable'
+      | 'set_no_location'
+  ): number => {
+    if (catalogNos.length === 0) return 0;
+    const targetSet = new Set(catalogNos.map((c) => c.trim().toLowerCase()));
+    const nowIso = new Date().toISOString();
+    const diffs: AuditItemDiff[] = [];
+
+    setSupplies((prev) =>
+      prev.map((s) => {
+        if (!targetSet.has(s.catalogNo.trim().toLowerCase())) return s;
+
+        if (action === 'archive') {
+          diffs.push({
+            catalogNo: s.catalogNo,
+            description: s.description,
+            changeType: 'archived',
+            summary: 'Moved to Archive via batch action',
+            category: s.category,
+            manufacturer: s.manufacturer,
+          });
+          return {
+            ...s,
+            isArchived: true,
+            archivedReason: 'manual_batch',
+            archivedAt: nowIso,
+          };
+        }
+
+        if (action === 'unarchive') {
+          diffs.push({
+            catalogNo: s.catalogNo,
+            description: s.description,
+            changeType: 'unarchived',
+            summary: 'Restored from Archive via batch action',
+            category: s.category,
+            manufacturer: s.manufacturer,
+          });
+          return {
+            ...s,
+            isArchived: false,
+            archivedReason: undefined,
+            archivedAt: undefined,
+          };
+        }
+
+        if (action === 'set_trunk_stock') {
+          diffs.push({
+            catalogNo: s.catalogNo,
+            description: s.description,
+            changeType: 'updated',
+            summary: 'Tagged as Trunk Stock',
+            category: s.category,
+            manufacturer: s.manufacturer,
+          });
+          return { ...s, isTrunkStock: true };
+        }
+
+        if (action === 'clear_trunk_stock') {
+          diffs.push({
+            catalogNo: s.catalogNo,
+            description: s.description,
+            changeType: 'updated',
+            summary: 'Removed Trunk Stock tag',
+            category: s.category,
+            manufacturer: s.manufacturer,
+          });
+          return { ...s, isTrunkStock: false };
+        }
+
+        if (action === 'set_research') {
+          diffs.push({
+            catalogNo: s.catalogNo,
+            description: s.description,
+            changeType: 'updated',
+            summary: 'Tagged as Research Item',
+            category: s.category,
+            manufacturer: s.manufacturer,
+          });
+          return { ...s, isResearch: true };
+        }
+
+        if (action === 'clear_research') {
+          diffs.push({
+            catalogNo: s.catalogNo,
+            description: s.description,
+            changeType: 'updated',
+            summary: 'Removed Research tag',
+            category: s.category,
+            manufacturer: s.manufacturer,
+          });
+          return { ...s, isResearch: false };
+        }
+
+        if (action === 'set_non_billable') {
+          diffs.push({
+            catalogNo: s.catalogNo,
+            description: s.description,
+            changeType: 'updated',
+            summary: 'Tagged as Non-Billable',
+            category: s.category,
+            manufacturer: s.manufacturer,
+          });
+          return { ...s, nonBillable: true };
+        }
+
+        if (action === 'clear_non_billable') {
+          diffs.push({
+            catalogNo: s.catalogNo,
+            description: s.description,
+            changeType: 'updated',
+            summary: 'Removed Non-Billable tag',
+            category: s.category,
+            manufacturer: s.manufacturer,
+          });
+          return { ...s, nonBillable: false };
+        }
+
+        diffs.push({
+          catalogNo: s.catalogNo,
+          description: s.description,
+          changeType: 'updated',
+          summary: 'Marked No Location',
+          category: s.category,
+          manufacturer: s.manufacturer,
+        });
+        return { ...s, hasNoLocation: true };
+      })
+    );
+
+    logAction(
+      'Batch Inventory Update',
+      `Applied "${action}" to ${catalogNos.length} selected item(s)`,
+      undefined,
+      {
+        updatedCount: catalogNos.length,
+        itemDiffs: diffs.slice(0, 100),
+      }
+    );
+
+    return catalogNos.length;
+  };
+
+  const runAutoArchiveSweep = (): number => {
+    const { nextSupplies, newlyArchivedCount } = applyAutoArchiveRule(supplies);
+    if (newlyArchivedCount > 0) {
+      setSupplies(nextSupplies);
+      logAction(
+        '365-Day Auto-Archive',
+        `Auto-archived ${newlyArchivedCount} item(s) with no activity in >365 days`,
+        undefined,
+        { autoArchivedCount: newlyArchivedCount }
+      );
+    }
+    return newlyArchivedCount;
+  };
+
   const resolveFlag = (id: string, resolutionNote?: string) => {
     const cleanNote = resolutionNote?.trim() || undefined;
     const now = new Date().toISOString();
@@ -768,10 +1083,6 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     );
   };
 
-  /**
-   * Strips a GTIN from any wrong supply record currently holding it, attaches it
-   * to targetCatalogNo, and optionally marks the associated discrepancy flag resolved.
-   */
   const reassignGtin = (
     targetCatalogNo: string,
     rawGtinInput: string,
@@ -1445,55 +1756,66 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     baseSupplies: Supply[],
     csvText: string,
     mode: 'replace' | 'merge'
-  ): { nextSupplies: Supply[]; added: number; updated: number; errors: string[] } => {
+  ): {
+    nextSupplies: Supply[];
+    added: number;
+    updated: number;
+    errors: string[];
+    diffs: AuditItemDiff[];
+    categoryBreakdown: Record<string, number>;
+  } => {
     const { supplies: parsed, errors } = parseQSightCSV(csvText);
+    const diffs: AuditItemDiff[] = [];
+    const categoryBreakdown: Record<string, number> = {};
+
     if (errors.length > 0 && parsed.length === 0) {
-      return { nextSupplies: baseSupplies, added: 0, updated: 0, errors };
+      return {
+        nextSupplies: baseSupplies,
+        added: 0,
+        updated: 0,
+        errors,
+        diffs,
+        categoryBreakdown,
+      };
     }
+
+    parsed.forEach((item) => {
+      const key = item.category || item.department || 'Uncategorized';
+      categoryBreakdown[key] = (categoryBreakdown[key] || 0) + 1;
+    });
 
     let addedCount = 0;
     let updatedCount = 0;
 
     if (mode === 'replace') {
-      const prevMetaByBaseCat = new Map<
-        string,
-        {
-          alias?: string;
-          category?: string;
-          criticalityTier?: CriticalityTier;
-          rgCritical?: boolean;
-          isTrunkStock?: boolean;
-          hasNoLocation?: boolean;
-          nonBillable?: boolean;
-          ifuUrl?: string;
-          lastUsedDate?: string;
-          lifecycleStatus?: LifecycleStatus;
-          backorderEta?: string;
-          backorderNote?: string;
-          replacedByCatalogNo?: string;
-        }
-      >();
+      const prevMetaByBaseCat = new Map<string, Supply>();
       baseSupplies.forEach((p) => {
-        prevMetaByBaseCat.set(normalizeCatalogBase(p.catalogNo).toLowerCase(), {
-          alias: p.alias,
-          category: p.category,
-          criticalityTier: p.criticalityTier,
-          rgCritical: p.rgCritical,
-          isTrunkStock: p.isTrunkStock,
-          hasNoLocation: p.hasNoLocation,
-          nonBillable: p.nonBillable,
-          ifuUrl: p.ifuUrl,
-          lastUsedDate: p.lastUsedDate,
-          lifecycleStatus: p.lifecycleStatus,
-          backorderEta: p.backorderEta,
-          backorderNote: p.backorderNote,
-          replacedByCatalogNo: p.replacedByCatalogNo,
-        });
+        prevMetaByBaseCat.set(normalizeCatalogBase(p.catalogNo).toLowerCase(), p);
       });
 
       const mergedReplace = deduplicateSupplies(
         parsed.map((s) => {
           const prior = prevMetaByBaseCat.get(normalizeCatalogBase(s.catalogNo).toLowerCase());
+          if (prior) {
+            diffs.push({
+              catalogNo: s.catalogNo,
+              description: s.description,
+              changeType: 'updated',
+              summary: `Replaced in catalog • Qty ${prior.quantityOnHand} → ${s.quantityOnHand}`,
+              category: s.category || prior.category,
+              manufacturer: s.manufacturer || prior.manufacturer,
+            });
+          } else {
+            diffs.push({
+              catalogNo: s.catalogNo,
+              description: s.description,
+              changeType: 'added',
+              summary: `Added in replace sync • Qty ${s.quantityOnHand}`,
+              category: s.category,
+              manufacturer: s.manufacturer,
+            });
+          }
+
           return {
             ...s,
             alias: mergeAliasStrings(prior?.alias, s.alias),
@@ -1501,10 +1823,17 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             criticalityTier: prior?.criticalityTier ?? s.criticalityTier,
             rgCritical: prior?.rgCritical ?? s.rgCritical,
             isTrunkStock: prior?.isTrunkStock ?? s.isTrunkStock,
+            isResearch: prior?.isResearch ?? s.isResearch,
             hasNoLocation: prior?.hasNoLocation ?? s.hasNoLocation,
             nonBillable: prior?.nonBillable ?? s.nonBillable,
             ifuUrl: prior?.ifuUrl ?? s.ifuUrl,
             lastUsedDate: prior?.lastUsedDate ?? s.lastUsedDate,
+            lastOrderDate: prior?.lastOrderDate ?? s.lastOrderDate,
+            lastReceiptDate: prior?.lastReceiptDate ?? s.lastReceiptDate,
+            dateFirstAdded: prior?.dateFirstAdded ?? s.dateFirstAdded,
+            isArchived: prior?.isArchived ?? s.isArchived,
+            archivedReason: prior?.archivedReason ?? s.archivedReason,
+            archivedAt: prior?.archivedAt ?? s.archivedAt,
             lifecycleStatus: prior?.lifecycleStatus ?? s.lifecycleStatus,
             backorderEta: prior?.backorderEta ?? s.backorderEta,
             backorderNote: prior?.backorderNote ?? s.backorderNote,
@@ -1514,7 +1843,14 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       );
 
       addedCount = mergedReplace.length;
-      return { nextSupplies: mergedReplace, added: addedCount, updated: 0, errors };
+      return {
+        nextSupplies: mergedReplace,
+        added: addedCount,
+        updated: 0,
+        errors,
+        diffs: diffs.slice(0, 120),
+        categoryBreakdown,
+      };
     }
 
     const next = [...baseSupplies];
@@ -1528,6 +1864,14 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
       if (idx !== -1) {
         const existing = next[idx];
+        diffs.push({
+          catalogNo: s.catalogNo,
+          description: s.description,
+          changeType: 'updated',
+          summary: `Qty ${existing.quantityOnHand} → ${s.quantityOnHand}`,
+          category: s.category || existing.category,
+          manufacturer: s.manufacturer || existing.manufacturer,
+        });
         next[idx] = {
           ...existing,
           ...s,
@@ -1537,10 +1881,17 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           criticalityTier: existing.criticalityTier,
           rgCritical: existing.rgCritical,
           isTrunkStock: existing.isTrunkStock,
+          isResearch: existing.isResearch,
           hasNoLocation: existing.hasNoLocation,
           nonBillable: existing.nonBillable,
           ifuUrl: existing.ifuUrl,
           lastUsedDate: existing.lastUsedDate,
+          lastOrderDate: existing.lastOrderDate,
+          lastReceiptDate: existing.lastReceiptDate,
+          dateFirstAdded: existing.dateFirstAdded,
+          isArchived: existing.isArchived,
+          archivedReason: existing.archivedReason,
+          archivedAt: existing.archivedAt,
           lifecycleStatus: existing.lifecycleStatus,
           backorderEta: existing.backorderEta,
           backorderNote: existing.backorderNote,
@@ -1548,6 +1899,14 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         };
         updatedCount++;
       } else {
+        diffs.push({
+          catalogNo: s.catalogNo,
+          description: s.description,
+          changeType: 'added',
+          summary: `New item • Qty ${s.quantityOnHand}`,
+          category: s.category,
+          manufacturer: s.manufacturer,
+        });
         next.push(s);
         addedCount++;
       }
@@ -1558,6 +1917,8 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       added: addedCount,
       updated: updatedCount,
       errors,
+      diffs: diffs.slice(0, 120),
+      categoryBreakdown,
     };
   };
 
@@ -1615,13 +1976,20 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     };
   };
 
-  const importAliasesCSV = (csvText: string) => {
+  const importAliasesCSV = (csvText: string, fileName?: string) => {
     const res = applyAliasesCSV(supplies, csvText);
     if (res.matchedAndUpdated > 0 || res.createdNewItems > 0) {
       setSupplies(res.nextSupplies);
       logAction(
         'Standard Names / Aliases Synced',
-        `Merged ${res.matchedAndUpdated} existing items and added ${res.createdNewItems} new catalog items.`
+        `Merged ${res.matchedAndUpdated} existing items and added ${res.createdNewItems} new catalog items.`,
+        undefined,
+        {
+          fileNames: fileName ? [fileName] : undefined,
+          uploadKinds: ['alias_sheet'],
+          addedCount: res.createdNewItems,
+          updatedCount: res.matchedAndUpdated,
+        }
       );
     }
     return {
@@ -1632,7 +2000,7 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     };
   };
 
-  const importCSV = (csvText: string, mode: 'replace' | 'merge') => {
+  const importCSV = (csvText: string, mode: 'replace' | 'merge', fileName?: string) => {
     const firstLine = (csvText.split(/\r?\n/)[0] || '').toLowerCase();
     const isAliasOnlySheet =
       (firstLine.includes('standard supply name') || firstLine.includes('cat/ref')) &&
@@ -1640,7 +2008,7 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       !firstLine.includes('par level');
 
     if (isAliasOnlySheet && mode === 'merge') {
-      const res = importAliasesCSV(csvText);
+      const res = importAliasesCSV(csvText, fileName);
       return {
         added: res.createdNewItems,
         updated: res.matchedAndUpdated,
@@ -1650,15 +2018,30 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
     const res = applyMainInventoryCSV(supplies, csvText, mode);
     if (res.errors.length === 0 || res.added > 0 || res.updated > 0) {
-      setSupplies(res.nextSupplies);
-      const todaySnap = buildDailySnapshot(res.nextSupplies, getTodayDateString());
+      const swept = applyAutoArchiveRule(res.nextSupplies);
+      setSupplies(swept.nextSupplies);
+      const todaySnap = buildDailySnapshot(swept.nextSupplies, getTodayDateString());
       setAnalyticsState((prev) => ({
         ...prev,
         snapshots: mergeInventorySnapshots(prev.snapshots, todaySnap),
       }));
+      const span = extractDateSpanFromCSV(csvText);
       logAction(
         'CSV Sync Completed',
-        `Imported ${res.added + res.updated} products (${mode} mode) & saved daily snapshot`
+        `Imported ${res.added + res.updated} products (${mode} mode) & saved daily snapshot`,
+        undefined,
+        {
+          fileNames: fileName ? [fileName] : undefined,
+          uploadKinds: ['main_inventory'],
+          dateSpanMin: span.min,
+          dateSpanMax: span.max,
+          totalRows: span.rowCount,
+          addedCount: res.added,
+          updatedCount: res.updated,
+          autoArchivedCount: swept.newlyArchivedCount,
+          categoryBreakdown: res.categoryBreakdown,
+          itemDiffs: res.diffs,
+        }
       );
     }
 
@@ -1673,13 +2056,29 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     let workingAnalytics: AnalyticsState = { ...analyticsState };
     const result: SmartSyncResult = { errors: [] };
 
+    const allDiffs: AuditItemDiff[] = [];
+    const combinedCategoryBreakdown: Record<string, number> = {};
+    const pendingCloudArchiveRows: Record<string, ArchivedTxRow[]> = {};
+    let overallMinDate: string | undefined;
+    let overallMaxDate: string | undefined;
+    let totalRowsCount = 0;
+
     for (const file of previews) {
       if (file.kind === 'unknown' || !file.csvText) continue;
+
+      const span = extractDateSpanFromCSV(file.csvText);
+      totalRowsCount += span.rowCount;
+      if (span.min && (!overallMinDate || span.min < overallMinDate)) overallMinDate = span.min;
+      if (span.max && (!overallMaxDate || span.max > overallMaxDate)) overallMaxDate = span.max;
 
       if (file.kind === 'main_inventory') {
         const res = applyMainInventoryCSV(workingSupplies, file.csvText, mainInventoryMode);
         workingSupplies = res.nextSupplies;
         result.errors.push(...res.errors);
+        allDiffs.push(...res.diffs);
+        Object.entries(res.categoryBreakdown).forEach(([k, v]) => {
+          combinedCategoryBreakdown[k] = (combinedCategoryBreakdown[k] || 0) + v;
+        });
         const today = getTodayDateString();
         const snap = buildDailySnapshot(workingSupplies, today);
         workingAnalytics = {
@@ -1720,15 +2119,21 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           locations,
           workingAnalytics.lotSummaries,
           workingAnalytics.transactionRollups,
-          workingAnalytics.seenTxFingerprints
+          workingAnalytics.seenTxFingerprints,
+          workingAnalytics.monthlyUsageRollups || {}
         );
         result.errors.push(...txRes.errors);
         workingAnalytics = {
           ...workingAnalytics,
           transactionRollups: txRes.rollups,
+          monthlyUsageRollups: txRes.monthlyRollups,
           seenTxFingerprints: txRes.seenFingerprints,
           txLastSyncedAt: new Date().toISOString(),
         };
+        Object.entries(txRes.monthlyArchiveRows || {}).forEach(([mk, rows]) => {
+          if (!pendingCloudArchiveRows[mk]) pendingCloudArchiveRows[mk] = [];
+          pendingCloudArchiveRows[mk].push(...rows);
+        });
         result.transactionDetail = {
           daysUpdated: txRes.daysUpdated,
           newRowsProcessed: txRes.newRowsProcessed,
@@ -1744,18 +2149,43 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           workingSupplies = workingSupplies.map((s) => {
             const rec = pacingRes.records[s.catalogNo.trim().toUpperCase()];
             if (!rec) return s;
-            const bestDate =
+
+            const bestUsed =
               rec.lastDateUsed && s.lastUsedDate
                 ? s.lastUsedDate > rec.lastDateUsed
                   ? s.lastUsedDate
                   : rec.lastDateUsed
                 : rec.lastDateUsed || s.lastUsedDate;
 
+            const bestOrder =
+              rec.lastOrderDate && s.lastOrderDate
+                ? s.lastOrderDate > rec.lastOrderDate
+                  ? s.lastOrderDate
+                  : rec.lastOrderDate
+                : rec.lastOrderDate || s.lastOrderDate;
+
+            const bestReceipt =
+              rec.lastReceiptDate && s.lastReceiptDate
+                ? s.lastReceiptDate > rec.lastReceiptDate
+                  ? s.lastReceiptDate
+                  : rec.lastReceiptDate
+                : rec.lastReceiptDate || s.lastReceiptDate;
+
+            const earliestAdded =
+              rec.dateFirstAdded && s.dateFirstAdded
+                ? s.dateFirstAdded < rec.dateFirstAdded
+                  ? s.dateFirstAdded
+                  : rec.dateFirstAdded
+                : rec.dateFirstAdded || s.dateFirstAdded;
+
             return {
               ...s,
               category: rec.productType || s.category,
               unitCost: s.unitCost ?? rec.unitPrice,
-              lastUsedDate: bestDate,
+              lastUsedDate: bestUsed,
+              lastOrderDate: bestOrder,
+              lastReceiptDate: bestReceipt,
+              dateFirstAdded: earliestAdded,
             };
           });
           workingAnalytics = {
@@ -1782,8 +2212,15 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       }
     }
 
-    setSupplies(workingSupplies);
+    const swept = applyAutoArchiveRule(workingSupplies);
+    setSupplies(swept.nextSupplies);
     setAnalyticsState(workingAnalytics);
+
+    if (Object.keys(pendingCloudArchiveRows).length > 0) {
+      archiveMonthlyTransactionsToCloud(pendingCloudArchiveRows).catch((err) => {
+        console.warn('Background Cloud Storage archive skipped:', err);
+      });
+    }
 
     const summaryParts: string[] = [];
     if (result.mainInventory) {
@@ -1807,9 +2244,26 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     if (result.aliasSheet) {
       summaryParts.push(`Aliases (${result.aliasSheet.matchedAndUpdated} updated)`);
     }
+    if (swept.newlyArchivedCount > 0) {
+      summaryParts.push(`Auto-Archived (${swept.newlyArchivedCount} >365d inactive)`);
+    }
 
     if (summaryParts.length > 0) {
-      logAction('Smart Dropzone Sync', summaryParts.join(' • '));
+      logAction('Smart Dropzone Sync', summaryParts.join(' • '), undefined, {
+        fileNames: previews.filter((p) => p.kind !== 'unknown').map((p) => p.fileName),
+        uploadKinds: previews.filter((p) => p.kind !== 'unknown').map((p) => p.kind),
+        dateSpanMin: overallMinDate,
+        dateSpanMax: overallMaxDate,
+        totalRows: totalRowsCount,
+        addedCount: result.mainInventory?.added || 0,
+        updatedCount: result.mainInventory?.updated || 0,
+        autoArchivedCount: swept.newlyArchivedCount,
+        categoryBreakdown:
+          Object.keys(combinedCategoryBreakdown).length > 0
+            ? combinedCategoryBreakdown
+            : undefined,
+        itemDiffs: allDiffs.slice(0, 120),
+      });
     }
 
     return result;
@@ -1979,6 +2433,9 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       cloudConnected,
       quickAdjustQuantity,
       updateSupply,
+      setSupplyArchived,
+      batchUpdateSupplies,
+      runAutoArchiveSweep,
       reassignGtin,
       setSupplyCriticality,
       toggleSupplyRgCritical,

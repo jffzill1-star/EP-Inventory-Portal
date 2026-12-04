@@ -29,9 +29,15 @@ export const HomeView: React.FC<HomeViewProps> = ({
 }) => {
   const { supplies, locations, activeRole } = useInventory();
   const [quickSearch, setQuickSearch] = useState('');
+  const [includeArchived, setIncludeArchived] = useState(false);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
 
-  const totalSupplies = supplies.length;
+  const activeSupplies = useMemo(
+    () => supplies.filter((s) => !s.isArchived),
+    [supplies]
+  );
+
+  const totalSupplies = activeSupplies.length;
   const locatedCatalogSet = useMemo(
     () =>
       new Set(
@@ -39,10 +45,10 @@ export const HomeView: React.FC<HomeViewProps> = ({
       ),
     [locations]
   );
-  const locatedCount = supplies.filter((s) =>
+  const locatedCount = activeSupplies.filter((s) =>
     locatedCatalogSet.has(s.catalogNo.toLowerCase())
   ).length;
-  const unlocatedCount = supplies.filter(
+  const unlocatedCount = activeSupplies.filter(
     (s) =>
       !s.isTrunkStock &&
       !s.hasNoLocation &&
@@ -51,10 +57,15 @@ export const HomeView: React.FC<HomeViewProps> = ({
   const locationPercentage =
     totalSupplies > 0 ? Math.round((locatedCount / totalSupplies) * 100) : 0;
 
+  const searchablePool = useMemo(
+    () => (includeArchived ? supplies : activeSupplies),
+    [includeArchived, supplies, activeSupplies]
+  );
+
   const searchResults = useMemo(() => {
     if (!quickSearch.trim()) return [];
-    return searchSupplies(supplies, quickSearch).slice(0, 6);
-  }, [supplies, quickSearch]);
+    return searchSupplies(searchablePool, quickSearch).slice(0, 6);
+  }, [searchablePool, quickSearch]);
 
   const canAccessAdminPanel =
     activeRole === 'Inventory Coordinator' || activeRole === 'Administrator';
@@ -110,7 +121,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
     {
       id: 'analytics',
       title: 'Analytics & Reports',
-      desc: 'Morning Huddle, 5-day burn heat map & RG audits',
+      desc: 'Morning Huddle, burn heat map & RG audits',
       icon: BarChart3,
       badge: '4 Tabs',
       color: 'bg-purple-600',
@@ -165,7 +176,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
           </p>
 
           {/* Quick-Find Input Bar */}
-          <div className="pt-2 relative z-40">
+          <div className="pt-2 relative z-40 space-y-2">
             <div className="relative flex items-center">
               <Search className="w-5 h-5 text-gray-400 absolute left-3.5 pointer-events-none" />
               <input
@@ -201,8 +212,28 @@ export const HomeView: React.FC<HomeViewProps> = ({
               )}
             </div>
 
+            {/* Include Archived Supplies Radial Toggle */}
+            <div className="flex items-center justify-end">
+              <button
+                type="button"
+                role="radio"
+                aria-checked={includeArchived}
+                onClick={() => setIncludeArchived((prev) => !prev)}
+                className="inline-flex items-center gap-1.5 text-xs font-semibold text-blue-50 hover:text-white transition"
+              >
+                <span
+                  className={`w-3.5 h-3.5 rounded-full border-2 flex items-center justify-center transition ${
+                    includeArchived ? 'border-white bg-white/20' : 'border-blue-200'
+                  }`}
+                >
+                  {includeArchived && <span className="w-2 h-2 rounded-full bg-white" />}
+                </span>
+                <span>Include Archived Supplies</span>
+              </button>
+            </div>
+
             {quickSearch.trim() !== '' && (
-              <div className="absolute left-0 right-0 top-full mt-2 bg-white rounded-xl shadow-2xl border border-gray-200 divide-y divide-gray-100 max-h-80 overflow-y-auto z-50">
+              <div className="absolute left-0 right-0 top-12 mt-2 bg-white rounded-xl shadow-2xl border border-gray-200 divide-y divide-gray-100 max-h-80 overflow-y-auto z-50">
                 <button
                   type="button"
                   onClick={handleSubmitQuickSearch}
@@ -231,37 +262,39 @@ export const HomeView: React.FC<HomeViewProps> = ({
                             <span className="font-mono text-xs font-bold text-[#0078D4] bg-blue-50 px-2 py-0.5 rounded">
                               {item.catalogNo}
                             </span>
+                            {item.isArchived && (
+                              <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-slate-200 text-slate-700">
+                                Archived
+                              </span>
+                            )}
                             {item.manufacturer && (
                               <span className="text-[11px] text-gray-500 font-medium">
                                 {item.manufacturer}
                               </span>
                             )}
-                            <span
-                              className={`text-[10px] font-bold px-1.5 py-0.5 rounded ${
-                                isMapped
-                                  ? 'bg-emerald-50 text-emerald-700'
+                            {!item.isArchived && (
+                              <span
+                                className={`text-[10px] font-bold px-1.5 py-0.5 rounded ${
+                                  isMapped
+                                    ? 'bg-emerald-50 text-emerald-700'
+                                    : item.isTrunkStock
+                                    ? 'bg-slate-100 text-slate-700'
+                                    : 'bg-amber-50 text-amber-700'
+                                }`}
+                              >
+                                {isMapped
+                                  ? 'Mapped'
                                   : item.isTrunkStock
-                                  ? 'bg-slate-100 text-slate-700'
-                                  : 'bg-amber-50 text-amber-700'
-                              }`}
-                            >
-                              {isMapped
-                                ? 'Mapped'
-                                : item.isTrunkStock
-                                ? 'Trunk Stock'
-                                : item.hasNoLocation
-                                ? 'No Location'
-                                : 'Unassigned'}
-                            </span>
+                                  ? 'Trunk Stock'
+                                  : item.hasNoLocation
+                                  ? 'No Location'
+                                  : 'Unassigned'}
+                              </span>
+                            )}
                           </div>
                           <p className="text-xs font-semibold text-gray-900 truncate mt-1">
                             {item.description}
                           </p>
-                          {item.alias && (
-                            <p className="text-[11px] text-gray-500 italic truncate">
-                              Alias: {item.alias}
-                            </p>
-                          )}
                         </div>
                         <div className="flex items-center gap-2 shrink-0">
                           <span className="text-xs font-bold text-gray-700 bg-gray-100 px-2 py-1 rounded-lg">
@@ -274,7 +307,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                   })
                 ) : (
                   <div className="p-4 text-center text-xs text-gray-500 font-medium">
-                    No matching products found for &ldquo;{quickSearch}&rdquo;
+                    No matching {includeArchived ? '' : 'active '}products found for &ldquo;{quickSearch}&rdquo;
                   </div>
                 )}
               </div>
@@ -283,7 +316,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
         </div>
       </div>
 
-      {/* Quick Metrics Bar */}
+      {/* Quick Metrics Bar (Excludes Archived Items) */}
       <div className="grid grid-cols-3 gap-3 relative z-10">
         <div className="bg-white rounded-2xl p-3.5 border border-gray-200/80 shadow-xs flex items-center gap-3">
           <div className="w-10 h-10 rounded-xl bg-blue-50 text-[#0078D4] flex items-center justify-center shrink-0">

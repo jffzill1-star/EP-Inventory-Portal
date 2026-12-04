@@ -25,10 +25,13 @@ import {
   Database,
   Users,
   Barcode,
+  Archive,
+  ChevronRight,
 } from 'lucide-react';
 import { useInventory, HierarchyCategory } from '../../context/InventoryContext';
 import { useAuth } from '../../context/AuthContext';
 import { UserRoleManager } from '../admin/UserRoleManager';
+import { ActivityDetailModal } from '../common/ActivityDetailModal';
 import { DEFAULT_ASSET_TYPES } from '../../utils/inventoryLogic';
 import { inspectSmartFiles } from '../../utils/qsightAnalyticsParsers';
 import {
@@ -36,9 +39,14 @@ import {
   SmartFilePreview,
   SmartSyncResult,
   QSightFileKind,
+  AuditLogEntry,
 } from '../../types/inventory';
 
 type AdminSectionPill = 'dropzone' | 'reviews' | 'hierarchy' | 'staff';
+
+interface AdminSettingsViewProps {
+  onOpenProduct?: (catalogNo: string) => void;
+}
 
 const FILE_KIND_BADGES: Record<QSightFileKind, { label: string; cls: string }> = {
   main_inventory: {
@@ -67,7 +75,9 @@ const FILE_KIND_BADGES: Record<QSightFileKind, { label: string; cls: string }> =
   },
 };
 
-export const AdminSettingsView: React.FC = () => {
+export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
+  onOpenProduct,
+}) => {
   const { role: assignedRole } = useAuth();
   const {
     supplies,
@@ -85,6 +95,7 @@ export const AdminSettingsView: React.FC = () => {
     reassignGtin,
     updateSupply,
     setSupplyLifecycle,
+    runAutoArchiveSweep,
     addAsset,
     toggleAssetActive,
     renameAsset,
@@ -114,8 +125,9 @@ export const AdminSettingsView: React.FC = () => {
   const [activePill, setActivePill] = useState<AdminSectionPill>(
     isAdmin ? 'dropzone' : 'reviews'
   );
+  const [selectedLog, setSelectedLog] = useState<AuditLogEntry | null>(null);
+  const [autoArchiveMsg, setAutoArchiveMsg] = useState<string | null>(null);
 
-  // Discrepancy Queue Pending vs Resolved toggle + Resolution Note + Reassign GTIN state
   const [flagTab, setFlagTab] = useState<'pending' | 'resolved'>('pending');
   const [resolvingFlagId, setResolvingFlagId] = useState<string | null>(null);
   const [resolutionDraft, setResolutionDraft] = useState('');
@@ -149,7 +161,6 @@ export const AdminSettingsView: React.FC = () => {
   const [movingAssetKey, setMovingAssetKey] = useState<string | null>(null);
   const [moveTargetArea, setMoveTargetArea] = useState(areas[0] || 'Sterile Core');
 
-  // Smart Multi-File Dropzone state
   const [csvMode, setCsvMode] = useState<'merge' | 'replace'>('merge');
   const [isDragging, setIsDragging] = useState(false);
   const [stagedPreviews, setStagedPreviews] = useState<SmartFilePreview[]>([]);
@@ -178,7 +189,7 @@ export const AdminSettingsView: React.FC = () => {
   }, [activeTierTab, areas, sections, storageTypes]);
 
   const noLocationReviewItems = useMemo(
-    () => supplies.filter((s) => Boolean(s.hasNoLocation)),
+    () => supplies.filter((s) => Boolean(s.hasNoLocation) && !s.isArchived),
     [supplies]
   );
 
@@ -220,6 +231,16 @@ export const AdminSettingsView: React.FC = () => {
     const res = commitSmartFiles(valid, csvMode);
     setSmartSyncResult(res);
     setStagedPreviews([]);
+  };
+
+  const handleRunAutoArchive = () => {
+    const archivedCount = runAutoArchiveSweep();
+    setAutoArchiveMsg(
+      archivedCount > 0
+        ? `Auto-archived ${archivedCount} inactive item(s) (>365 days without activity).`
+        : 'All active items have activity within the last 365 days — 0 newly archived.'
+    );
+    setTimeout(() => setAutoArchiveMsg(null), 5000);
   };
 
   const handleConfirmReassignGtin = (flagId: string, targetCatalogNo: string) => {
@@ -674,7 +695,22 @@ export const AdminSettingsView: React.FC = () => {
                 <Sparkles className="w-3.5 h-3.5" />
                 <span>Bulk FDA GUDID Sync</span>
               </button>
+
+              <button
+                type="button"
+                onClick={handleRunAutoArchive}
+                className="px-3 py-2 bg-slate-800 hover:bg-slate-900 text-white font-bold text-xs rounded-xl flex items-center gap-1.5"
+              >
+                <Archive className="w-3.5 h-3.5" />
+                <span>Run 365-Day Auto-Archive Sweep</span>
+              </button>
             </div>
+
+            {autoArchiveMsg && (
+              <div className="p-3 rounded-xl bg-slate-100 border border-slate-300 text-xs font-bold text-slate-900">
+                {autoArchiveMsg}
+              </div>
+            )}
 
             {snapshotStatus && (
               <div className="p-3 rounded-xl bg-blue-50 border border-blue-200 text-xs font-bold text-blue-900">
@@ -829,7 +865,6 @@ export const AdminSettingsView: React.FC = () => {
                                   setReassignFeedback(null);
                                 }}
                                 className="px-3 py-1.5 bg-blue-50 hover:bg-blue-100 text-[#0078D4] border border-blue-200 font-bold rounded-lg flex items-center gap-1"
-                                title="Strip a mis-mapped GTIN from another item and assign it here"
                               >
                                 <Barcode className="w-3.5 h-3.5" />
                                 <span>Reassign GTIN</span>
@@ -1007,26 +1042,45 @@ export const AdminSettingsView: React.FC = () => {
             )}
           </div>
 
+          {/* Selectable Drill-Down Activity Log */}
           <div className="bg-white rounded-2xl p-5 border border-gray-200/80 shadow-xs space-y-3">
-            <h2 className="text-sm font-bold text-gray-900 flex items-center gap-2">
-              <History className="w-4 h-4 text-gray-500" />
-              Recent Activity Log ({supplies.length} SKUs •{' '}
-              {locations.filter((l) => l.active).length} active mappings)
-            </h2>
-            <div className="divide-y divide-gray-100 max-h-64 overflow-y-auto text-xs">
-              {auditLogs.slice(0, 30).map((log) => (
-                <div key={log.id} className="py-2 flex items-center justify-between gap-2">
-                  <div>
-                    <span className="font-bold text-gray-800">{log.action}: </span>
-                    <span className="text-gray-600">{log.details}</span>
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <h2 className="text-sm font-bold text-gray-900 flex items-center gap-2">
+                <History className="w-4 h-4 text-gray-500" />
+                Recent Activity Log ({supplies.filter((s) => !s.isArchived).length} active SKUs •{' '}
+                {locations.filter((l) => l.active).length} active mappings)
+              </h2>
+              <span className="text-[11px] text-gray-400">Tap any entry for details</span>
+            </div>
+            <div className="divide-y divide-gray-100 max-h-72 overflow-y-auto text-xs">
+              {auditLogs.slice(0, 40).map((log) => (
+                <button
+                  key={log.id}
+                  type="button"
+                  onClick={() => setSelectedLog(log)}
+                  className="w-full py-2.5 px-2 -mx-2 rounded-xl hover:bg-blue-50/70 transition text-left flex items-center justify-between gap-2"
+                >
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <span className="font-bold text-gray-900">{log.action}</span>
+                      {log.meta?.dateSpanMin && (
+                        <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 font-bold">
+                          {log.meta.dateSpanMin} → {log.meta.dateSpanMax}
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-gray-600 truncate mt-0.5">{log.details}</p>
                   </div>
-                  <span className="text-[10px] text-gray-400 shrink-0">
-                    {new Date(log.timestamp).toLocaleTimeString([], {
-                      hour: '2-digit',
-                      minute: '2-digit',
-                    })}
-                  </span>
-                </div>
+                  <div className="flex items-center gap-1.5 shrink-0 text-[10px] text-gray-400">
+                    <span>
+                      {new Date(log.timestamp).toLocaleTimeString([], {
+                        hour: '2-digit',
+                        minute: '2-digit',
+                      })}
+                    </span>
+                    <ChevronRight className="w-3.5 h-3.5 text-gray-300" />
+                  </div>
+                </button>
               ))}
             </div>
           </div>
@@ -1451,6 +1505,13 @@ export const AdminSettingsView: React.FC = () => {
           <UserRoleManager />
         </div>
       )}
+
+      {/* Activity Log Detail Modal */}
+      <ActivityDetailModal
+        log={selectedLog}
+        onClose={() => setSelectedLog(null)}
+        onOpenProduct={onOpenProduct}
+      />
     </div>
   );
 };

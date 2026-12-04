@@ -10,6 +10,7 @@ import {
   ClipboardList,
   BarChart3,
   Settings,
+  Map as MapIcon,
 } from 'lucide-react';
 import { useInventory } from '../../context/InventoryContext';
 import { useAuth } from '../../context/AuthContext';
@@ -19,7 +20,7 @@ import { PWAInstallButton } from './PWAInstallButton';
 interface HeaderProps {
   currentView: string;
   onNavigateHome: () => void;
-  onNavigateView?: (view: 'inventory' | 'browse' | 'analytics' | 'admin') => void;
+  onNavigateView?: (view: 'inventory' | 'browse' | 'map' | 'analytics' | 'admin') => void;
   onBack?: () => void;
   title?: string;
 }
@@ -74,7 +75,7 @@ export const Header: React.FC<HeaderProps> = ({
   };
 
   const navPills: {
-    id: 'inventory' | 'browse' | 'analytics' | 'admin';
+    id: 'inventory' | 'browse' | 'map' | 'analytics' | 'admin';
     label: string;
     icon: typeof ClipboardList;
     active: boolean;
@@ -90,6 +91,12 @@ export const Header: React.FC<HeaderProps> = ({
       label: 'Storage',
       icon: Boxes,
       active: currentView === 'browse',
+    },
+    {
+      id: 'map',
+      label: 'Floor Map',
+      icon: MapIcon,
+      active: currentView === 'map',
     },
     {
       id: 'analytics',

@@ -7,6 +7,7 @@ import {
   LotEntrySummary,
   DailyTransactionRollup,
   DailyItemTxMetrics,
+  MonthlyUsageRollup,
   StockedInstantAddEvent,
   TransactionWasteEvent,
   PhysicianDayCluster,
@@ -15,9 +16,12 @@ import {
   UsagePacingRecord,
 } from '../types/inventory';
 import { readSpreadsheetFileAsCSV } from './inventoryLogic';
+import { hashFingerprint } from './compression';
+import { ArchivedTxRow } from './cloudArchive';
 
-const MAX_ROLLING_DAYS = 30;
-const MAX_FINGERPRINTS = 8000;
+const MAX_ROLLING_DAYS = 90;
+const MAX_ROLLING_MONTHS = 24;
+const MAX_FINGERPRINTS = 100000;
 
 function parseCSVRows(text: string): string[][] {
   const rows: string[][] = [];
@@ -103,7 +107,7 @@ export function getTodayDateString(): string {
   return formatISODate(new Date());
 }
 
-function parseQSightDate(raw?: string): string | undefined {
+export function parseQSightDate(raw?: string): string | undefined {
   if (!raw || !raw.trim()) return undefined;
   const trimmed = raw.trim();
 
@@ -125,6 +129,36 @@ function parseQSightDate(raw?: string): string | undefined {
     return formatISODate(parsed);
   }
   return undefined;
+}
+
+export function extractDateSpanFromCSV(
+  csvText: string
+): { min?: string; max?: string; rowCount: number } {
+  const rows = parseCSVRows(csvText).filter((r) => r.some((c) => c.trim() !== ''));
+  if (rows.length < 2) return { rowCount: 0 };
+
+  const rawHeaders = rows[0].map((h) => h.replace(/^\uFEFF/, '').trim().toLowerCase());
+  const dateCols = rawHeaders
+    .map((h, idx) =>
+      h.includes('date') && !h.includes('expiration') ? idx : -1
+    )
+    .filter((idx) => idx !== -1);
+
+  if (dateCols.length === 0) return { rowCount: rows.length - 1 };
+
+  let minDate: string | undefined;
+  let maxDate: string | undefined;
+
+  for (let i = 1; i < rows.length; i++) {
+    for (const colIdx of dateCols) {
+      const iso = parseQSightDate(rows[i][colIdx]);
+      if (!iso) continue;
+      if (!minDate || iso < minDate) minDate = iso;
+      if (!maxDate || iso > maxDate) maxDate = iso;
+    }
+  }
+
+  return { min: minDate, max: maxDate, rowCount: rows.length - 1 };
 }
 
 export function isVirtualBundleCatalog(catalogNo: string, description?: string): boolean {
@@ -208,18 +242,18 @@ export async function inspectSmartFiles(files: File[]): Promise<SmartFilePreview
       let summaryText = '';
 
       if (kind === 'main_inventory') {
-        summaryText = `${dataRowCount} catalog rows • Updates On-Hand, Par, Product Type & Qty on Order + saves today's snapshot`;
+        summaryText = `${dataRowCount.toLocaleString()} catalog rows • Updates On-Hand, Par, Product Type & Qty on Order + saves today's snapshot`;
       } else if (kind === 'lot_expiration') {
-        summaryText = `${dataRowCount} lot rows • Updates lot counts, expiration runway & unit prices`;
+        summaryText = `${dataRowCount.toLocaleString()} lot rows • Updates lot counts, expiration runway & unit prices`;
       } else if (kind === 'transaction_detail') {
-        summaryText = `${dataRowCount} transaction rows • PHI-free rollup (ignores Encounter Type & User Name, auto-deduplicates)`;
+        summaryText = `${dataRowCount.toLocaleString()} transaction rows • PHI-free 90d daily + 24m monthly rollup + Cloud Storage archive (gzipped)`;
       } else if (kind === 'usage_pacing') {
-        summaryText = `${dataRowCount} pacing rows • Imports Product Type, Last Date Used On Patient & Total Usage`;
+        summaryText = `${dataRowCount.toLocaleString()} pacing rows • Imports Product Type, Last Date Used On Patient & Total Usage`;
       } else if (kind === 'alias_sheet') {
-        summaryText = `${dataRowCount} alias rows • Merges Standard Supply Names into existing catalog`;
+        summaryText = `${dataRowCount.toLocaleString()} alias rows • Merges Standard Supply Names into existing catalog`;
       } else {
         warnings.push('Unrecognized headers — this file will be skipped.');
-        summaryText = `${dataRowCount} rows • Unrecognized format`;
+        summaryText = `${dataRowCount.toLocaleString()} rows • Unrecognized format`;
       }
 
       previews.push({
@@ -256,10 +290,6 @@ export async function inspectSmartFiles(files: File[]): Promise<SmartFilePreview
   return previews.sort((a, b) => order[a.kind] - order[b.kind]);
 }
 
-/**
- * Parses UsagePacing CSV (including Product Type, Last Date Used On Patient,
- * Total Usage, Recommended Par, and Current Price Each).
- */
 export function parseUsagePacingCSV(csvText: string): {
   records: Record<string, UsagePacingRecord>;
   withLastUsedDate: number;
@@ -311,6 +341,11 @@ export function parseUsagePacingCSV(csvText: string): {
 
     const productType = typeIdx !== -1 && cols[typeIdx] ? cols[typeIdx].trim() : undefined;
     const lastDateUsed = lastUsedIdx !== -1 ? parseQSightDate(cols[lastUsedIdx]) : undefined;
+    const lastOrderDate = lastOrderIdx !== -1 ? parseQSightDate(cols[lastOrderIdx]) : undefined;
+    const lastReceiptDate =
+      lastReceiptIdx !== -1 ? parseQSightDate(cols[lastReceiptIdx]) : undefined;
+    const dateFirstAdded =
+      firstAddedIdx !== -1 ? parseQSightDate(cols[firstAddedIdx]) : undefined;
     const totalUsage = totalUsageIdx !== -1 ? parseNumber(cols[totalUsageIdx]) : 0;
     const parsedPrice = priceIdx !== -1 ? parseOptionalNumber(cols[priceIdx]) : undefined;
     const unitPrice = parsedPrice !== undefined && parsedPrice > 0 ? parsedPrice : undefined;
@@ -327,10 +362,9 @@ export function parseUsagePacingCSV(csvText: string): {
         inventoryQty: invQtyIdx !== -1 ? parseOptionalNumber(cols[invQtyIdx]) : undefined,
         unitPrice,
         lastDateUsed,
-        lastOrderDate: lastOrderIdx !== -1 ? parseQSightDate(cols[lastOrderIdx]) : undefined,
-        lastReceiptDate:
-          lastReceiptIdx !== -1 ? parseQSightDate(cols[lastReceiptIdx]) : undefined,
-        dateFirstAdded: firstAddedIdx !== -1 ? parseQSightDate(cols[firstAddedIdx]) : undefined,
+        lastOrderDate,
+        lastReceiptDate,
+        dateFirstAdded,
       };
     } else {
       const hadDate = Boolean(existing.lastDateUsed);
@@ -341,6 +375,27 @@ export function parseUsagePacingCSV(csvText: string): {
             : lastDateUsed
           : existing.lastDateUsed || lastDateUsed;
 
+      const bestLastOrder =
+        existing.lastOrderDate && lastOrderDate
+          ? existing.lastOrderDate > lastOrderDate
+            ? existing.lastOrderDate
+            : lastOrderDate
+          : existing.lastOrderDate || lastOrderDate;
+
+      const bestLastReceipt =
+        existing.lastReceiptDate && lastReceiptDate
+          ? existing.lastReceiptDate > lastReceiptDate
+            ? existing.lastReceiptDate
+            : lastReceiptDate
+          : existing.lastReceiptDate || lastReceiptDate;
+
+      const earliestFirstAdded =
+        existing.dateFirstAdded && dateFirstAdded
+          ? existing.dateFirstAdded < dateFirstAdded
+            ? existing.dateFirstAdded
+            : dateFirstAdded
+          : existing.dateFirstAdded || dateFirstAdded;
+
       if (!hadDate && bestLastUsed) withLastUsedDate++;
 
       records[key] = {
@@ -349,6 +404,9 @@ export function parseUsagePacingCSV(csvText: string): {
         unitPrice: existing.unitPrice ?? unitPrice,
         totalUsage: existing.totalUsage + totalUsage,
         lastDateUsed: bestLastUsed,
+        lastOrderDate: bestLastOrder,
+        lastReceiptDate: bestLastReceipt,
+        dateFirstAdded: earliestFirstAdded,
         recommendedPar:
           existing.recommendedPar ??
           (recParIdx !== -1 ? parseOptionalNumber(cols[recParIdx]) : undefined),
@@ -395,7 +453,7 @@ export function mergeInventorySnapshots(
 
   return Array.from(byDate.values())
     .sort((a, b) => a.date.localeCompare(b.date))
-    .slice(-MAX_ROLLING_DAYS);
+    .slice(-30);
 }
 
 export function parseLotExpirationCSV(csvText: string): {
@@ -558,9 +616,12 @@ export function parseTransactionDetailCSV(
   locations: SupplyLocation[],
   lotSummaries: Record<string, LotSummary>,
   existingRollups: DailyTransactionRollup[],
-  existingFingerprints: string[]
+  existingFingerprints: string[],
+  existingMonthlyRollups: Record<string, MonthlyUsageRollup> = {}
 ): {
   rollups: DailyTransactionRollup[];
+  monthlyRollups: Record<string, MonthlyUsageRollup>;
+  monthlyArchiveRows: Record<string, ArchivedTxRow[]>;
   seenFingerprints: string[];
   daysUpdated: number;
   newRowsProcessed: number;
@@ -575,6 +636,8 @@ export function parseTransactionDetailCSV(
   if (rows.length < 2) {
     return {
       rollups: existingRollups,
+      monthlyRollups: existingMonthlyRollups,
+      monthlyArchiveRows: {},
       seenFingerprints: existingFingerprints,
       daysUpdated: 0,
       newRowsProcessed: 0,
@@ -600,6 +663,8 @@ export function parseTransactionDetailCSV(
   if (dateIdx === -1 || catIdx === -1 || txTypeIdx === -1 || qtyIdx === -1) {
     return {
       rollups: existingRollups,
+      monthlyRollups: existingMonthlyRollups,
+      monthlyArchiveRows: {},
       seenFingerprints: existingFingerprints,
       daysUpdated: 0,
       newRowsProcessed: 0,
@@ -618,8 +683,17 @@ export function parseTransactionDetailCSV(
   const supplyByCat = new Map<string, Supply>();
   supplies.forEach((s) => supplyByCat.set(s.catalogNo.trim().toUpperCase(), s));
 
-  const fingerprintSet = new Set<string>(existingFingerprints);
+  const fingerprintSet = new Set<string>();
+  const normalizedExisting: string[] = [];
+  for (const fp of existingFingerprints) {
+    const compact = fp.includes('|') ? hashFingerprint(fp) : fp;
+    if (!fingerprintSet.has(compact)) {
+      fingerprintSet.add(compact);
+      normalizedExisting.push(compact);
+    }
+  }
   const newFingerprints: string[] = [];
+  const monthlyArchiveRows: Record<string, ArchivedTxRow[]> = {};
 
   const rollupByDate = new Map<string, DailyTransactionRollup>();
   for (const r of existingRollups) {
@@ -635,6 +709,56 @@ export function parseTransactionDetailCSV(
       loanerEvents: [...r.loanerEvents],
     });
   }
+
+  const monthlyMap = new Map<string, MonthlyUsageRollup>();
+  Object.entries(existingMonthlyRollups || {}).forEach(([monthKey, m]) => {
+    const clonedItems: MonthlyUsageRollup['items'] = {};
+    Object.entries(m.items || {}).forEach(([k, v]) => {
+      clonedItems[k] = { ...v };
+    });
+    const clonedDocs: MonthlyUsageRollup['physicians'] = {};
+    Object.entries(m.physicians || {}).forEach(([docName, catMap]) => {
+      clonedDocs[docName] = {};
+      Object.entries(catMap || {}).forEach(([k, v]) => {
+        clonedDocs[docName][k] = { ...v };
+      });
+    });
+    monthlyMap.set(monthKey, {
+      month: m.month || monthKey,
+      items: clonedItems,
+      physicians: clonedDocs,
+    });
+  });
+
+  const recordMonthlyUsage = (
+    monthKey: string,
+    catKey: string,
+    leadPhysician: string,
+    usedDelta: number,
+    attemptedDelta: number
+  ) => {
+    let mRollup = monthlyMap.get(monthKey);
+    if (!mRollup) {
+      mRollup = { month: monthKey, items: {}, physicians: {} };
+      monthlyMap.set(monthKey, mRollup);
+    }
+    if (!mRollup.items[catKey]) {
+      mRollup.items[catKey] = { used: 0, attempted: 0 };
+    }
+    mRollup.items[catKey].used += usedDelta;
+    mRollup.items[catKey].attempted += attemptedDelta;
+
+    if (leadPhysician) {
+      if (!mRollup.physicians[leadPhysician]) {
+        mRollup.physicians[leadPhysician] = {};
+      }
+      if (!mRollup.physicians[leadPhysician][catKey]) {
+        mRollup.physicians[leadPhysician][catKey] = { used: 0, attempted: 0 };
+      }
+      mRollup.physicians[leadPhysician][catKey].used += usedDelta;
+      mRollup.physicians[leadPhysician][catKey].attempted += attemptedDelta;
+    }
+  };
 
   const touchedDates = new Set<string>();
   let newRowsProcessed = 0;
@@ -652,22 +776,45 @@ export function parseTransactionDetailCSV(
 
     const dateIso = parseQSightDate(rawDate);
     if (!dateIso) continue;
+    const monthKey = dateIso.slice(0, 7);
 
     const lotNo = lotIdx !== -1 ? (cols[lotIdx] || '').trim() : '';
     const qtyRaw = parseNumber(cols[qtyIdx]);
     const absQty = Math.abs(Math.round(qtyRaw)) || 1;
     const postQty = postQtyIdx !== -1 ? Math.round(parseNumber(cols[postQtyIdx])) : undefined;
 
-    const fp = `${rawDate}|${catalogNo.toUpperCase()}|${lotNo}|${txTypeRaw}|${qtyRaw}|${postQty ?? ''}`;
-    if (fingerprintSet.has(fp)) {
+    const rawFp = `${rawDate}|${catalogNo.toUpperCase()}|${lotNo}|${txTypeRaw}|${qtyRaw}|${postQty ?? ''}`;
+    const fpHash = hashFingerprint(rawFp);
+
+    if (fingerprintSet.has(fpHash)) {
       duplicatesSkipped++;
       continue;
     }
 
-    fingerprintSet.add(fp);
-    newFingerprints.push(fp);
+    fingerprintSet.add(fpHash);
+    newFingerprints.push(fpHash);
     newRowsProcessed++;
     touchedDates.add(dateIso);
+
+    const catKey = catalogNo.toUpperCase();
+    const description = descIdx !== -1 ? (cols[descIdx] || '').trim() : catalogNo;
+    const leadPhysician = physicianIdx !== -1 ? (cols[physicianIdx] || '').trim() : '';
+    const txPar = parIdx !== -1 ? parseNumber(cols[parIdx]) : 0;
+    const txOnOrder = onOrderIdx !== -1 ? Math.round(parseNumber(cols[onOrderIdx])) : undefined;
+
+    // Collect compact PHI-free row for Cloud Storage monthly archive
+    if (!monthlyArchiveRows[monthKey]) {
+      monthlyArchiveRows[monthKey] = [];
+    }
+    monthlyArchiveRows[monthKey].push({
+      d: dateIso,
+      c: catKey,
+      q: absQty,
+      t: txTypeRaw,
+      ...(leadPhysician ? { p: leadPhysician } : {}),
+      ...(lotNo ? { l: lotNo } : {}),
+      f: fpHash,
+    });
 
     let dayRollup = rollupByDate.get(dateIso);
     if (!dayRollup) {
@@ -683,12 +830,6 @@ export function parseTransactionDetailCSV(
       rollupByDate.set(dateIso, dayRollup);
     }
     dayRollup.rowCount++;
-
-    const catKey = catalogNo.toUpperCase();
-    const description = descIdx !== -1 ? (cols[descIdx] || '').trim() : catalogNo;
-    const leadPhysician = physicianIdx !== -1 ? (cols[physicianIdx] || '').trim() : '';
-    const txPar = parIdx !== -1 ? parseNumber(cols[parIdx]) : 0;
-    const txOnOrder = onOrderIdx !== -1 ? Math.round(parseNumber(cols[onOrderIdx])) : undefined;
 
     const supply = supplyByCat.get(catKey);
     const unitPrice = supply?.unitCost ?? lotSummaries[catKey]?.unitPrice ?? 0;
@@ -713,6 +854,7 @@ export function parseTransactionDetailCSV(
 
     if (txLower === 'used - patient procedure') {
       metrics.used += absQty;
+      recordMonthlyUsage(monthKey, catKey, leadPhysician, absQty, 0);
       if (leadPhysician) {
         let cluster = dayRollup.physicianClusters.find(
           (c) => c.leadPhysician.toLowerCase() === leadPhysician.toLowerCase()
@@ -759,6 +901,7 @@ export function parseTransactionDetailCSV(
     } else if (txLower === 'opened - attempted to use') {
       metrics.wasteAttempted += absQty;
       wasteEventsCount++;
+      recordMonthlyUsage(monthKey, catKey, leadPhysician, 0, absQty);
       dayRollup.wasteEvents.push({
         date: dateIso,
         catalogNo,
@@ -809,12 +952,22 @@ export function parseTransactionDetailCSV(
     .sort((a, b) => a.date.localeCompare(b.date))
     .slice(-MAX_ROLLING_DAYS);
 
-  const mergedFingerprints = [...existingFingerprints, ...newFingerprints].slice(
+  const sortedMonthKeys = Array.from(monthlyMap.keys())
+    .sort((a, b) => a.localeCompare(b))
+    .slice(-MAX_ROLLING_MONTHS);
+  const mergedMonthlyRollups: Record<string, MonthlyUsageRollup> = {};
+  for (const mk of sortedMonthKeys) {
+    mergedMonthlyRollups[mk] = monthlyMap.get(mk)!;
+  }
+
+  const mergedFingerprints = [...normalizedExisting, ...newFingerprints].slice(
     -MAX_FINGERPRINTS
   );
 
   return {
     rollups: mergedRollups,
+    monthlyRollups: mergedMonthlyRollups,
+    monthlyArchiveRows,
     seenFingerprints: mergedFingerprints,
     daysUpdated: touchedDates.size,
     newRowsProcessed,

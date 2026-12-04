@@ -3,15 +3,23 @@ import {
   ClipboardList,
   Search,
   MapPin,
+  MapPinOff,
   AlertTriangle,
   ArrowRight,
-  Plus,
   Package,
   ArrowUpDown,
   ArrowUp,
   ArrowDown,
   X,
   RotateCcw,
+  Archive,
+  Truck,
+  Ban,
+  CheckSquare,
+  Square,
+  Users,
+  Calendar,
+  FlaskConical,
 } from 'lucide-react';
 import { useInventory } from '../../context/InventoryContext';
 import { getStockStatus, searchSupplies } from '../../utils/inventoryLogic';
@@ -23,6 +31,8 @@ interface InventoryListViewProps {
   initialFilter?: string;
   initialQuery?: string;
   onQueryChange?: (query: string) => void;
+  initialPhysician?: string;
+  onPhysicianChange?: (physician: string) => void;
 }
 
 type SortField =
@@ -32,8 +42,74 @@ type SortField =
   | 'quantityOnHand'
   | 'parLevel'
   | 'quantityOnOrder'
+  | 'unitCost'
+  | 'totalValue'
+  | 'totalUsage'
   | 'manufacturer'
   | 'area';
+
+interface SortRule {
+  field: SortField;
+  dir: 'asc' | 'desc';
+}
+
+type PhysicianTimeframe = 'all' | '7' | '30' | '60' | '90' | 'custom';
+
+interface PhysicianItemUsage {
+  usedQty: number;
+  attemptedQty: number;
+  totalQty: number;
+  lastDate: string;
+}
+
+interface PersistedInventoryViewState {
+  statusFilter: string;
+  deptFilter: 'All' | 'EP' | 'Cath Lab' | 'IR' | 'General';
+  zoneFilter: string;
+  mfgFilter: string;
+  productTypeFilter: string;
+  includeArchivedInSearch: boolean;
+  physicianTimeframe: PhysicianTimeframe;
+  customStartDate: string;
+  customEndDate: string;
+  sortChain: SortRule[];
+  scrollY: number;
+  restoreScrollOnMount: boolean;
+}
+
+const DEFAULT_SORT_CHAIN: SortRule[] = [{ field: 'description', dir: 'asc' }];
+
+const SORT_FIELD_LABELS: Record<SortField, string> = {
+  description: 'Product Name',
+  catalogNo: 'Catalog #',
+  unitCost: 'Unit Cost',
+  totalValue: 'Total Value',
+  totalUsage: 'Total Usage',
+  category: 'Product Type',
+  quantityOnHand: 'On Hand',
+  parLevel: 'Par Level',
+  quantityOnOrder: 'Qty on Order',
+  manufacturer: 'Manufacturer',
+  area: 'Area (Zone)',
+};
+
+// Module-level cache so filters, chained sorts, and scroll position survive product detail navigation
+let persistedViewState: PersistedInventoryViewState | null = null;
+
+function formatCurrency(val: number): string {
+  return new Intl.NumberFormat('en-US', {
+    style: 'currency',
+    currency: 'USD',
+    maximumFractionDigits: 0,
+  }).format(val);
+}
+
+function toISODateString(d: Date): string {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
 
 export const InventoryListView: React.FC<InventoryListViewProps> = ({
   onOpenProduct,
@@ -41,32 +117,141 @@ export const InventoryListView: React.FC<InventoryListViewProps> = ({
   initialFilter,
   initialQuery = '',
   onQueryChange,
+  initialPhysician = '',
+  onPhysicianChange,
 }) => {
-  const { supplies, locations, activeRole, updateSupply } = useInventory();
+  const {
+    supplies,
+    locations,
+    analyticsState,
+    activeRole,
+    updateSupply,
+    setSupplyArchived,
+    batchUpdateSupplies,
+  } = useInventory();
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const longPressTimerRef = useRef<number | null>(null);
 
   const canManageLocations =
     activeRole === 'Inventory Coordinator' || activeRole === 'Administrator';
 
   const [searchTerm, setSearchTerm] = useState(initialQuery);
-  const [statusFilter, setStatusFilter] = useState<string>(
-    initialFilter === 'inventory-unlocated' ? 'unlocated' : 'all'
+  const [includeArchivedInSearch, setIncludeArchivedInSearch] = useState(
+    () => persistedViewState?.includeArchivedInSearch ?? false
   );
-  const [deptFilter, setDeptFilter] = useState<'All' | 'EP' | 'Cath Lab' | 'IR' | 'General'>('All');
-  const [zoneFilter, setZoneFilter] = useState<string>('all');
-  const [mfgFilter, setMfgFilter] = useState<string>('all');
-  const [productTypeFilter, setProductTypeFilter] = useState<string>('all');
+  const [statusFilter, setStatusFilter] = useState<string>(() => {
+    if (persistedViewState) return persistedViewState.statusFilter;
+    return initialFilter === 'inventory-unlocated' ? 'unlocated' : 'all';
+  });
+  const [deptFilter, setDeptFilter] = useState<'All' | 'EP' | 'Cath Lab' | 'IR' | 'General'>(
+    () => persistedViewState?.deptFilter ?? 'All'
+  );
+  const [zoneFilter, setZoneFilter] = useState<string>(
+    () => persistedViewState?.zoneFilter ?? 'all'
+  );
+  const [mfgFilter, setMfgFilter] = useState<string>(
+    () => persistedViewState?.mfgFilter ?? 'all'
+  );
+  const [productTypeFilter, setProductTypeFilter] = useState<string>(
+    () => persistedViewState?.productTypeFilter ?? 'all'
+  );
 
-  const [sortBy, setSortBy] = useState<SortField>('description');
-  const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc');
+  // Direct Physician dropdown + Timeframe sub-filter
+  const [selectedPhysician, setSelectedPhysician] = useState<string>(
+    initialPhysician || 'all'
+  );
+  const [physicianTimeframe, setPhysicianTimeframe] = useState<PhysicianTimeframe>(
+    () => persistedViewState?.physicianTimeframe ?? 'all'
+  );
+  const [customStartDate, setCustomStartDate] = useState<string>(
+    () => persistedViewState?.customStartDate ?? ''
+  );
+  const [customEndDate, setCustomEndDate] = useState<string>(
+    () => persistedViewState?.customEndDate ?? ''
+  );
+
+  // Chained multi-level sort stack
+  const [sortChain, setSortChain] = useState<SortRule[]>(() =>
+    persistedViewState?.sortChain && persistedViewState.sortChain.length > 0
+      ? persistedViewState.sortChain
+      : DEFAULT_SORT_CHAIN
+  );
+
+  const [selectionMode, setSelectionMode] = useState(false);
+  const [selectedCatalogs, setSelectedCatalogs] = useState<Set<string>>(new Set());
+
+  // Sync persisted filter & sort state on every change
+  useEffect(() => {
+    persistedViewState = {
+      statusFilter,
+      deptFilter,
+      zoneFilter,
+      mfgFilter,
+      productTypeFilter,
+      includeArchivedInSearch,
+      physicianTimeframe,
+      customStartDate,
+      customEndDate,
+      sortChain,
+      scrollY: persistedViewState?.scrollY ?? 0,
+      restoreScrollOnMount: persistedViewState?.restoreScrollOnMount ?? false,
+    };
+  }, [
+    statusFilter,
+    deptFilter,
+    zoneFilter,
+    mfgFilter,
+    productTypeFilter,
+    includeArchivedInSearch,
+    physicianTimeframe,
+    customStartDate,
+    customEndDate,
+    sortChain,
+  ]);
+
+  // Restore scroll position when returning from a product card
+  useEffect(() => {
+    if (persistedViewState?.restoreScrollOnMount && persistedViewState.scrollY > 0) {
+      const targetY = persistedViewState.scrollY;
+      persistedViewState.restoreScrollOnMount = false;
+      const timer = window.setTimeout(() => {
+        window.scrollTo({ top: targetY, behavior: 'auto' });
+      }, 40);
+      return () => window.clearTimeout(timer);
+    }
+  }, []);
 
   useEffect(() => {
     setSearchTerm(initialQuery);
   }, [initialQuery]);
 
+  useEffect(() => {
+    if (initialPhysician) {
+      setSelectedPhysician(initialPhysician);
+    }
+  }, [initialPhysician]);
+
+  const handleOpenProductWithScrollSave = (catalogNo: string) => {
+    if (persistedViewState) {
+      persistedViewState.scrollY = window.scrollY;
+      persistedViewState.restoreScrollOnMount = true;
+    }
+    onOpenProduct(catalogNo);
+  };
+
   const handleUpdateSearch = (val: string) => {
     setSearchTerm(val);
     onQueryChange?.(val);
+  };
+
+  const handlePhysicianChange = (val: string) => {
+    setSelectedPhysician(val);
+    onPhysicianChange?.(val === 'all' ? '' : val);
+    if (val === 'all') {
+      setPhysicianTimeframe('all');
+      setCustomStartDate('');
+      setCustomEndDate('');
+    }
   };
 
   const locationsByCatalog = useMemo(() => {
@@ -81,8 +266,154 @@ export const InventoryListView: React.FC<InventoryListViewProps> = ({
     return map;
   }, [locations]);
 
+  // Compute active date bounds for the Physician Timeframe filter
+  const { minDateIso, maxDateIso } = useMemo(() => {
+    if (selectedPhysician === 'all' || physicianTimeframe === 'all') {
+      return {
+        minDateIso: undefined as string | undefined,
+        maxDateIso: undefined as string | undefined,
+      };
+    }
+    if (physicianTimeframe === 'custom') {
+      return {
+        minDateIso: customStartDate || undefined,
+        maxDateIso: customEndDate || undefined,
+      };
+    }
+    const days = Number(physicianTimeframe);
+    const cutoff = new Date();
+    cutoff.setDate(cutoff.getDate() - days);
+    return {
+      minDateIso: toISODateString(cutoff),
+      maxDateIso: undefined,
+    };
+  }, [selectedPhysician, physicianTimeframe, customStartDate, customEndDate]);
+
+  // Collect all available physicians + overall total usage + filtered usage for selected physician
+  const { availablePhysicians, selectedPhysicianUsageByCat, totalUsageByCat } = useMemo(() => {
+    const docSet = new Set<string>();
+    const selectedDocMap = new Map<string, PhysicianItemUsage>();
+    const overallMap = new Map<string, { totalUsage: number; lastDate?: string }>();
+
+    Object.entries(analyticsState.usagePacing || {}).forEach(([catKey, rec]) => {
+      const upper = catKey.trim().toUpperCase();
+      overallMap.set(upper, {
+        totalUsage: rec.totalUsage || 0,
+        lastDate: rec.lastDateUsed,
+      });
+    });
+
+    const isDateInRange = (dateIso: string): boolean => {
+      if (!dateIso) return false;
+      if (minDateIso && dateIso < minDateIso) return false;
+      if (maxDateIso && dateIso > maxDateIso) return false;
+      return true;
+    };
+
+    const addSelectedDocUsage = (
+      catUpper: string,
+      date: string,
+      usedDelta: number,
+      attemptedDelta: number
+    ) => {
+      const existing = selectedDocMap.get(catUpper) || {
+        usedQty: 0,
+        attemptedQty: 0,
+        totalQty: 0,
+        lastDate: date,
+      };
+      existing.usedQty += usedDelta;
+      existing.attemptedQty += attemptedDelta;
+      existing.totalQty += usedDelta + attemptedDelta;
+      if (date && (!existing.lastDate || date > existing.lastDate)) {
+        existing.lastDate = date;
+      }
+      selectedDocMap.set(catUpper, existing);
+    };
+
+    const selectedDocLower =
+      selectedPhysician !== 'all' ? selectedPhysician.trim().toLowerCase() : '';
+
+    for (const rollup of analyticsState.transactionRollups || []) {
+      Object.entries(rollup.items || {}).forEach(([catKey, metrics]) => {
+        const upper = catKey.trim().toUpperCase();
+        const txQty = (metrics.used || 0) + (metrics.wasteAttempted || 0);
+        if (txQty <= 0) return;
+        const curr = overallMap.get(upper) || { totalUsage: 0, lastDate: undefined };
+        curr.totalUsage = Math.max(curr.totalUsage, txQty);
+        if (!curr.lastDate || rollup.date > curr.lastDate) {
+          curr.lastDate = rollup.date;
+        }
+        overallMap.set(upper, curr);
+      });
+
+      for (const cluster of rollup.physicianClusters || []) {
+        const docName = (cluster.leadPhysician || '').trim();
+        if (!docName) continue;
+        docSet.add(docName);
+
+        if (
+          selectedDocLower &&
+          docName.toLowerCase() === selectedDocLower &&
+          isDateInRange(rollup.date)
+        ) {
+          Object.entries(cluster.catalogCounts || {}).forEach(([cat, count]) => {
+            if (count > 0) {
+              addSelectedDocUsage(cat.trim().toUpperCase(), rollup.date, count, 0);
+            }
+          });
+        }
+      }
+
+      for (const ev of rollup.wasteEvents || []) {
+        if (ev.bucket !== 'opened_attempted') continue;
+        const docName = (ev.leadPhysician || '').trim();
+        if (!docName) continue;
+        docSet.add(docName);
+
+        if (
+          selectedDocLower &&
+          docName.toLowerCase() === selectedDocLower &&
+          isDateInRange(ev.date)
+        ) {
+          addSelectedDocUsage(ev.catalogNo.trim().toUpperCase(), ev.date, 0, ev.qty || 1);
+        }
+      }
+    }
+
+    return {
+      availablePhysicians: Array.from(docSet).sort((a, b) => a.localeCompare(b)),
+      selectedPhysicianUsageByCat: selectedDocMap,
+      totalUsageByCat: overallMap,
+    };
+  }, [
+    analyticsState.transactionRollups,
+    analyticsState.usagePacing,
+    selectedPhysician,
+    minDateIso,
+    maxDateIso,
+  ]);
+
+  const activeSuppliesCount = useMemo(
+    () => supplies.filter((s) => !s.isArchived).length,
+    [supplies]
+  );
+
+  const archivedSuppliesCount = useMemo(
+    () => supplies.filter((s) => Boolean(s.isArchived)).length,
+    [supplies]
+  );
+
+  const researchSuppliesCount = useMemo(
+    () => supplies.filter((s) => !s.isArchived && Boolean(s.isResearch)).length,
+    [supplies]
+  );
+
   const mappedSuppliesCount = useMemo(
-    () => supplies.filter((s) => locationsByCatalog.has(s.catalogNo.toLowerCase())).length,
+    () =>
+      supplies.filter(
+        (s) => !s.isArchived && locationsByCatalog.has(s.catalogNo.toLowerCase())
+      ).length,
     [supplies, locationsByCatalog]
   );
 
@@ -110,21 +441,63 @@ export const InventoryListView: React.FC<InventoryListViewProps> = ({
     return Array.from(set).sort((a, b) => a.localeCompare(b));
   }, [supplies]);
 
-  const handleSortFieldChange = (newField: SortField) => {
-    setSortBy(newField);
-    if (newField === 'quantityOnOrder' || newField === 'parLevel') {
-      setSortDir('desc');
-    } else {
-      setSortDir('asc');
+  const getDefaultDirForField = (field: SortField): 'asc' | 'desc' => {
+    if (
+      field === 'quantityOnOrder' ||
+      field === 'parLevel' ||
+      field === 'unitCost' ||
+      field === 'totalValue' ||
+      field === 'totalUsage'
+    ) {
+      return 'desc';
     }
+    return 'asc';
+  };
+
+  const handleAddSortRule = (field: SortField) => {
+    setSortChain((prev) => {
+      const existingIdx = prev.findIndex((r) => r.field === field);
+      if (existingIdx !== -1) {
+        const next = [...prev];
+        next[existingIdx] = {
+          ...next[existingIdx],
+          dir: next[existingIdx].dir === 'asc' ? 'desc' : 'asc',
+        };
+        return next;
+      }
+      // If only default description sort is active and user picks a new primary, append so chaining is effortless
+      return [...prev, { field, dir: getDefaultDirForField(field) }];
+    });
+  };
+
+  const handleFlipSortRule = (field: SortField) => {
+    setSortChain((prev) =>
+      prev.map((r) =>
+        r.field === field ? { ...r, dir: r.dir === 'asc' ? 'desc' : 'asc' } : r
+      )
+    );
+  };
+
+  const handleRemoveSortRule = (field: SortField) => {
+    setSortChain((prev) => {
+      const next = prev.filter((r) => r.field !== field);
+      return next.length > 0 ? next : DEFAULT_SORT_CHAIN;
+    });
   };
 
   const filteredAndSortedSupplies = useMemo(() => {
-    const baseList = searchTerm.trim()
-      ? searchSupplies(supplies, searchTerm)
-      : supplies;
+    const hasSearch = searchTerm.trim() !== '';
+    const baseList = hasSearch ? searchSupplies(supplies, searchTerm) : supplies;
 
     const filtered = baseList.filter((s) => {
+      const isArchived = Boolean(s.isArchived);
+
+      if (statusFilter === 'archived') {
+        if (!isArchived) return false;
+      } else {
+        if (isArchived && !includeArchivedInSearch) return false;
+      }
+
       const itemLocs = locationsByCatalog.get(s.catalogNo.toLowerCase()) || [];
       const isLocated = itemLocs.length > 0;
 
@@ -135,6 +508,7 @@ export const InventoryListView: React.FC<InventoryListViewProps> = ({
         return false;
       }
       if (statusFilter === 'located' && !isLocated) return false;
+      if (statusFilter === 'research' && !s.isResearch) return false;
       if (statusFilter === 'low_stock') {
         const st = getStockStatus(s.quantityOnHand, s.parLevel);
         if (st.status !== 'low' && st.status !== 'critical') return false;
@@ -163,20 +537,21 @@ export const InventoryListView: React.FC<InventoryListViewProps> = ({
         }
       }
 
+      if (selectedPhysician !== 'all') {
+        const catUpper = s.catalogNo.trim().toUpperCase();
+        if (!selectedPhysicianUsageByCat.has(catUpper)) return false;
+      }
+
       return true;
     });
 
-    const mult = sortDir === 'asc' ? 1 : -1;
-
-    return [...filtered].sort((a, b) => {
-      switch (sortBy) {
+    const compareByField = (a: (typeof supplies)[number], b: (typeof supplies)[number], field: SortField): number => {
+      switch (field) {
         case 'catalogNo':
-          return (
-            a.catalogNo.localeCompare(b.catalogNo, undefined, {
-              numeric: true,
-              sensitivity: 'base',
-            }) * mult
-          );
+          return a.catalogNo.localeCompare(b.catalogNo, undefined, {
+            numeric: true,
+            sensitivity: 'base',
+          });
 
         case 'category': {
           const catA = (a.category || '').trim();
@@ -184,11 +559,11 @@ export const InventoryListView: React.FC<InventoryListViewProps> = ({
           if (!catA && !catB) return 0;
           if (!catA) return 1;
           if (!catB) return -1;
-          return catA.localeCompare(catB, undefined, { sensitivity: 'base' }) * mult;
+          return catA.localeCompare(catB, undefined, { sensitivity: 'base' });
         }
 
         case 'quantityOnHand':
-          return (a.quantityOnHand - b.quantityOnHand) * mult;
+          return a.quantityOnHand - b.quantityOnHand;
 
         case 'parLevel': {
           const parA = a.parLevel ?? -1;
@@ -196,11 +571,40 @@ export const InventoryListView: React.FC<InventoryListViewProps> = ({
           if (parA === -1 && parB === -1) return 0;
           if (parA === -1) return 1;
           if (parB === -1) return -1;
-          return (parA - parB) * mult;
+          return parA - parB;
         }
 
         case 'quantityOnOrder':
-          return ((a.quantityOnOrder ?? 0) - (b.quantityOnOrder ?? 0)) * mult;
+          return (a.quantityOnOrder ?? 0) - (b.quantityOnOrder ?? 0);
+
+        case 'unitCost': {
+          const costA = a.unitCost ?? -1;
+          const costB = b.unitCost ?? -1;
+          if (costA === -1 && costB === -1) return 0;
+          if (costA === -1) return 1;
+          if (costB === -1) return -1;
+          return costA - costB;
+        }
+
+        case 'totalValue': {
+          const valA = (a.unitCost ?? 0) * (a.quantityOnHand || 0);
+          const valB = (b.unitCost ?? 0) * (b.quantityOnHand || 0);
+          return valA - valB;
+        }
+
+        case 'totalUsage': {
+          const catA = a.catalogNo.trim().toUpperCase();
+          const catB = b.catalogNo.trim().toUpperCase();
+          const useA =
+            selectedPhysician !== 'all'
+              ? selectedPhysicianUsageByCat.get(catA)?.totalQty ?? 0
+              : totalUsageByCat.get(catA)?.totalUsage ?? 0;
+          const useB =
+            selectedPhysician !== 'all'
+              ? selectedPhysicianUsageByCat.get(catB)?.totalQty ?? 0
+              : totalUsageByCat.get(catB)?.totalUsage ?? 0;
+          return useA - useB;
+        }
 
         case 'manufacturer': {
           const mfgA = (a.manufacturer || '').trim();
@@ -208,7 +612,7 @@ export const InventoryListView: React.FC<InventoryListViewProps> = ({
           if (!mfgA && !mfgB) return 0;
           if (!mfgA) return 1;
           if (!mfgB) return -1;
-          return mfgA.localeCompare(mfgB, undefined, { sensitivity: 'base' }) * mult;
+          return mfgA.localeCompare(mfgB, undefined, { sensitivity: 'base' });
         }
 
         case 'area': {
@@ -217,49 +621,147 @@ export const InventoryListView: React.FC<InventoryListViewProps> = ({
           if (!locA && !locB) return 0;
           if (!locA) return 1;
           if (!locB) return -1;
-          return locA.localeCompare(locB, undefined, { sensitivity: 'base' }) * mult;
+          return locA.localeCompare(locB, undefined, { sensitivity: 'base' });
         }
 
         case 'description':
         default:
-          return (
-            a.description.localeCompare(b.description, undefined, {
-              numeric: true,
-              sensitivity: 'base',
-            }) * mult
-          );
+          return a.description.localeCompare(b.description, undefined, {
+            numeric: true,
+            sensitivity: 'base',
+          });
       }
+    };
+
+    return [...filtered].sort((a, b) => {
+      for (const rule of sortChain) {
+        const cmp = compareByField(a, b, rule.field);
+        if (cmp !== 0) {
+          return rule.dir === 'asc' ? cmp : -cmp;
+        }
+      }
+      return 0;
     });
   }, [
     supplies,
     locationsByCatalog,
     searchTerm,
+    includeArchivedInSearch,
     statusFilter,
     deptFilter,
     zoneFilter,
     mfgFilter,
     productTypeFilter,
-    sortBy,
-    sortDir,
+    selectedPhysician,
+    selectedPhysicianUsageByCat,
+    totalUsageByCat,
+    sortChain,
   ]);
+
+  // Summary cost & usage metrics for selected Physician + Timeframe
+  const physicianSummary = useMemo(() => {
+    if (selectedPhysician === 'all') return null;
+    let totalUnits = 0;
+    let estSpend = 0;
+    for (const s of filteredAndSortedSupplies) {
+      const stats = selectedPhysicianUsageByCat.get(s.catalogNo.trim().toUpperCase());
+      if (!stats) continue;
+      totalUnits += stats.totalQty;
+      estSpend += stats.totalQty * (s.unitCost ?? 0);
+    }
+    return {
+      skuCount: filteredAndSortedSupplies.length,
+      totalUnits,
+      estSpend,
+    };
+  }, [selectedPhysician, filteredAndSortedSupplies, selectedPhysicianUsageByCat]);
+
+  const isDefaultSort =
+    sortChain.length === 1 &&
+    sortChain[0].field === 'description' &&
+    sortChain[0].dir === 'asc';
 
   const hasActiveFilters =
     searchTerm.trim() !== '' ||
+    includeArchivedInSearch ||
     statusFilter !== 'all' ||
     deptFilter !== 'All' ||
     zoneFilter !== 'all' ||
     mfgFilter !== 'all' ||
-    productTypeFilter !== 'all';
+    productTypeFilter !== 'all' ||
+    selectedPhysician !== 'all' ||
+    !isDefaultSort;
 
   const handleResetFilters = () => {
     handleUpdateSearch('');
+    setIncludeArchivedInSearch(false);
     setStatusFilter('all');
     setDeptFilter('All');
     setZoneFilter('all');
     setMfgFilter('all');
     setProductTypeFilter('all');
-    setSortBy('description');
-    setSortDir('asc');
+    handlePhysicianChange('all');
+    setSortChain(DEFAULT_SORT_CHAIN);
+    persistedViewState = null;
+  };
+
+  const toggleSelectItem = (catalogNo: string) => {
+    setSelectedCatalogs((prev) => {
+      const next = new Set(prev);
+      if (next.has(catalogNo)) next.delete(catalogNo);
+      else next.add(catalogNo);
+      if (next.size === 0) setSelectionMode(false);
+      return next;
+    });
+  };
+
+  const handleSelectAllVisible = () => {
+    setSelectionMode(true);
+    if (selectedCatalogs.size === filteredAndSortedSupplies.length) {
+      setSelectedCatalogs(new Set());
+      setSelectionMode(false);
+    } else {
+      setSelectedCatalogs(new Set(filteredAndSortedSupplies.map((s) => s.catalogNo)));
+    }
+  };
+
+  const exitSelectionMode = () => {
+    setSelectionMode(false);
+    setSelectedCatalogs(new Set());
+  };
+
+  const startLongPress = (catalogNo: string) => {
+    if (!canManageLocations) return;
+    longPressTimerRef.current = window.setTimeout(() => {
+      setSelectionMode(true);
+      setSelectedCatalogs((prev) => new Set(prev).add(catalogNo));
+    }, 450);
+  };
+
+  const cancelLongPress = () => {
+    if (longPressTimerRef.current) {
+      window.clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+  };
+
+  const handleBatchAction = (
+    action:
+      | 'archive'
+      | 'unarchive'
+      | 'set_trunk_stock'
+      | 'set_non_billable'
+      | 'set_no_location'
+      | 'set_research'
+  ) => {
+    const list = Array.from(selectedCatalogs);
+    if (list.length === 0) return;
+    if (action === 'set_research') {
+      list.forEach((cat) => updateSupply(cat, { isResearch: true }));
+    } else {
+      batchUpdateSupplies(list, action);
+    }
+    exitSelectionMode();
   };
 
   return (
@@ -272,47 +774,183 @@ export const InventoryListView: React.FC<InventoryListViewProps> = ({
             Clinical Master Inventory
           </h1>
           <p className="text-xs text-gray-500">
-            {supplies.length} items cataloged • {mappedSuppliesCount} mapped to storage
+            {activeSuppliesCount} active SKUs • {mappedSuppliesCount} mapped
+            {researchSuppliesCount > 0 ? ` • ${researchSuppliesCount} research` : ''}
+            {archivedSuppliesCount > 0 ? ` • ${archivedSuppliesCount} archived` : ''}
           </p>
         </div>
 
-        <span className="text-xs font-bold px-3 py-1 rounded-full bg-blue-50 text-[#0078D4] border border-blue-100">
-          Showing {filteredAndSortedSupplies.length} of {supplies.length}
-        </span>
-      </div>
-
-      {/* Search, Filter & Sort Toolbar */}
-      <div className="bg-white rounded-2xl p-4 border border-gray-200/80 shadow-xs space-y-3">
-        {/* Search Bar */}
-        <div className="relative flex items-center">
-          <Search className="w-5 h-5 text-gray-400 absolute left-3.5 pointer-events-none" />
-          <input
-            ref={searchInputRef}
-            type="text"
-            value={searchTerm}
-            onChange={(e) => handleUpdateSearch(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') {
-                e.preventDefault();
-                searchInputRef.current?.blur();
-              }
-            }}
-            placeholder="Search catalog, item name, alias, product type, or manufacturer..."
-            className="w-full pl-11 pr-10 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#0078D4]"
-          />
-          {searchTerm && (
+        <div className="flex items-center gap-2">
+          {canManageLocations && (
             <button
               type="button"
-              onClick={() => handleUpdateSearch('')}
-              className="absolute right-3 p-1 rounded-lg text-gray-400 hover:text-gray-600 hover:bg-gray-200"
-              aria-label="Clear search"
+              onClick={handleSelectAllVisible}
+              className={`px-3 py-1 rounded-full text-xs font-bold border transition flex items-center gap-1.5 ${
+                selectionMode
+                  ? 'bg-[#0078D4] text-white border-[#0078D4]'
+                  : 'bg-white text-gray-700 border-gray-200 hover:bg-gray-50'
+              }`}
             >
-              <X className="w-4 h-4" />
+              {selectionMode && selectedCatalogs.size === filteredAndSortedSupplies.length ? (
+                <CheckSquare className="w-3.5 h-3.5" />
+              ) : (
+                <Square className="w-3.5 h-3.5" />
+              )}
+              <span>
+                {selectionMode
+                  ? selectedCatalogs.size === filteredAndSortedSupplies.length
+                    ? 'Deselect All'
+                    : 'Select All'
+                  : 'Select All'}
+              </span>
             </button>
+          )}
+          <span className="text-xs font-bold px-3 py-1 rounded-full bg-blue-50 text-[#0078D4] border border-blue-100">
+            Showing {filteredAndSortedSupplies.length}
+          </span>
+        </div>
+      </div>
+
+      {/* Contextual Bulk Action Bar */}
+      {canManageLocations && selectionMode && selectedCatalogs.size > 0 && (
+        <div className="sticky top-16 z-30 bg-slate-900 text-white rounded-2xl p-3 shadow-xl flex items-center justify-between gap-2 flex-wrap">
+          <div className="flex items-center gap-2 text-xs font-bold">
+            <span className="px-2.5 py-1 rounded-full bg-[#0078D4] text-white">
+              {selectedCatalogs.size} selected
+            </span>
+            <button
+              type="button"
+              onClick={exitSelectionMode}
+              className="text-slate-300 hover:text-white underline text-[11px]"
+            >
+              Cancel
+            </button>
+          </div>
+
+          <div className="flex items-center gap-1.5 flex-wrap">
+            {selectedCatalogs.size === 1 && (
+              <button
+                type="button"
+                onClick={() => {
+                  const only = Array.from(selectedCatalogs)[0];
+                  exitSelectionMode();
+                  onAssignLocation(only);
+                }}
+                title="Map Location"
+                className="px-2.5 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-xs font-bold flex items-center gap-1"
+              >
+                <MapPin className="w-3.5 h-3.5" />
+                <span>Map</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => handleBatchAction('set_no_location')}
+              title="Mark No Location"
+              className="px-2.5 py-1.5 rounded-xl bg-slate-700 hover:bg-slate-600 text-white text-xs font-bold flex items-center gap-1"
+            >
+              <MapPinOff className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">No Location</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => handleBatchAction('set_trunk_stock')}
+              title="Mark Trunk Stock"
+              className="px-2.5 py-1.5 rounded-xl bg-slate-700 hover:bg-slate-600 text-white text-xs font-bold flex items-center gap-1"
+            >
+              <Truck className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Trunk</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => handleBatchAction('set_research')}
+              title="Mark as Research Item"
+              className="px-2.5 py-1.5 rounded-xl bg-purple-700 hover:bg-purple-600 text-white text-xs font-bold flex items-center gap-1"
+            >
+              <FlaskConical className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Research</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => handleBatchAction('set_non_billable')}
+              title="Mark Non-Billable"
+              className="px-2.5 py-1.5 rounded-xl bg-slate-700 hover:bg-slate-600 text-white text-xs font-bold flex items-center gap-1"
+            >
+              <Ban className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Non-Billable</span>
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                handleBatchAction(statusFilter === 'archived' ? 'unarchive' : 'archive')
+              }
+              title={statusFilter === 'archived' ? 'Restore Selected' : 'Archive Selected'}
+              className="px-2.5 py-1.5 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-bold flex items-center gap-1"
+            >
+              <Archive className="w-3.5 h-3.5" />
+              <span>{statusFilter === 'archived' ? 'Restore' : 'Archive'}</span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Search, Filter & Chained Sort Toolbar */}
+      <div className="bg-white rounded-2xl p-4 border border-gray-200/80 shadow-xs space-y-3">
+        {/* Search Bar + Include Archived Radial Toggle */}
+        <div className="space-y-1.5">
+          <div className="relative flex items-center">
+            <Search className="w-5 h-5 text-gray-400 absolute left-3.5 pointer-events-none" />
+            <input
+              ref={searchInputRef}
+              type="text"
+              value={searchTerm}
+              onChange={(e) => handleUpdateSearch(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  searchInputRef.current?.blur();
+                }
+              }}
+              placeholder="Search catalog, item name, alias, product type, or manufacturer..."
+              className="w-full pl-11 pr-10 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#0078D4]"
+            />
+            {searchTerm && (
+              <button
+                type="button"
+                onClick={() => handleUpdateSearch('')}
+                className="absolute right-3 p-1 rounded-lg text-gray-400 hover:text-gray-600 hover:bg-gray-200"
+                aria-label="Clear search"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            )}
+          </div>
+
+          {statusFilter !== 'archived' && (
+            <div className="flex items-center justify-end px-1">
+              <button
+                type="button"
+                role="radio"
+                aria-checked={includeArchivedInSearch}
+                onClick={() => setIncludeArchivedInSearch((prev) => !prev)}
+                className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-gray-600 hover:text-[#0078D4] transition"
+              >
+                <span
+                  className={`w-3.5 h-3.5 rounded-full border-2 flex items-center justify-center transition ${
+                    includeArchivedInSearch ? 'border-[#0078D4]' : 'border-gray-400'
+                  }`}
+                >
+                  {includeArchivedInSearch && (
+                    <span className="w-2 h-2 rounded-full bg-[#0078D4]" />
+                  )}
+                </span>
+                <span>Include Archived Supplies</span>
+              </button>
+            </div>
           )}
         </div>
 
-        {/* Status & Department Filter Pills */}
+        {/* Status, Research, Archived & Department Filter Pills */}
         <div className="flex items-center gap-2 overflow-x-auto text-xs pb-0.5">
           <button
             onClick={() => setStatusFilter('all')}
@@ -355,6 +993,28 @@ export const InventoryListView: React.FC<InventoryListViewProps> = ({
           >
             Low / Critical Stock
           </button>
+          <button
+            onClick={() => setStatusFilter('research')}
+            className={`px-3 py-1.5 rounded-lg font-semibold transition flex items-center gap-1.5 shrink-0 ${
+              statusFilter === 'research'
+                ? 'bg-purple-600 text-white'
+                : 'bg-purple-50 text-purple-700 hover:bg-purple-100'
+            }`}
+          >
+            <FlaskConical className="w-3.5 h-3.5" />
+            <span>Research ({researchSuppliesCount})</span>
+          </button>
+          <button
+            onClick={() => setStatusFilter('archived')}
+            className={`px-3 py-1.5 rounded-lg font-semibold transition flex items-center gap-1.5 shrink-0 ${
+              statusFilter === 'archived'
+                ? 'bg-slate-700 text-white'
+                : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+            }`}
+          >
+            <Archive className="w-3.5 h-3.5" />
+            <span>Archived ({archivedSuppliesCount})</span>
+          </button>
 
           <div className="h-4 w-px bg-gray-200 mx-0.5 shrink-0" />
 
@@ -374,14 +1034,14 @@ export const InventoryListView: React.FC<InventoryListViewProps> = ({
           ))}
         </div>
 
-        {/* Secondary Filters (Product Type, Area/Zone & Manufacturer) + Multi-Field Sort */}
+        {/* Secondary Filters: Product Type, Area, Manufacturer, Physician, Add Sort Level */}
         <div className="pt-2.5 border-t border-gray-100 grid grid-cols-1 sm:grid-cols-12 gap-2 items-center">
-          <div className="sm:col-span-3">
+          <div className="sm:col-span-2">
             <select
               value={productTypeFilter}
               onChange={(e) => setProductTypeFilter(e.target.value)}
               aria-label="Filter by Product Type"
-              className="w-full px-3 py-2 bg-gray-50 border border-gray-200 rounded-xl text-xs font-semibold text-gray-700 focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#0078D4]"
+              className="w-full px-2.5 py-2 bg-gray-50 border border-gray-200 rounded-xl text-xs font-semibold text-gray-700 focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#0078D4]"
             >
               <option value="all">Product Type: All</option>
               {availableProductTypes.map((pt) => (
@@ -392,12 +1052,12 @@ export const InventoryListView: React.FC<InventoryListViewProps> = ({
             </select>
           </div>
 
-          <div className="sm:col-span-3">
+          <div className="sm:col-span-2">
             <select
               value={zoneFilter}
               onChange={(e) => setZoneFilter(e.target.value)}
               aria-label="Filter by Area (Zone)"
-              className="w-full px-3 py-2 bg-gray-50 border border-gray-200 rounded-xl text-xs font-semibold text-gray-700 focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#0078D4]"
+              className="w-full px-2.5 py-2 bg-gray-50 border border-gray-200 rounded-xl text-xs font-semibold text-gray-700 focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#0078D4]"
             >
               <option value="all">Area (Zone): All</option>
               {availableZones.map((zone) => (
@@ -408,12 +1068,12 @@ export const InventoryListView: React.FC<InventoryListViewProps> = ({
             </select>
           </div>
 
-          <div className="sm:col-span-3">
+          <div className="sm:col-span-2">
             <select
               value={mfgFilter}
               onChange={(e) => setMfgFilter(e.target.value)}
               aria-label="Filter by Manufacturer"
-              className="w-full px-3 py-2 bg-gray-50 border border-gray-200 rounded-xl text-xs font-semibold text-gray-700 focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#0078D4]"
+              className="w-full px-2.5 py-2 bg-gray-50 border border-gray-200 rounded-xl text-xs font-semibold text-gray-700 focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#0078D4]"
             >
               <option value="all">Manufacturer: All</option>
               {availableManufacturers.map((mfg) => (
@@ -424,51 +1084,166 @@ export const InventoryListView: React.FC<InventoryListViewProps> = ({
             </select>
           </div>
 
-          <div className="sm:col-span-3 flex items-center gap-1.5">
-            <div className="relative flex-1">
-              <ArrowUpDown className="w-3.5 h-3.5 text-gray-400 absolute left-2.5 top-2.5 pointer-events-none" />
+          {/* Direct Physician Dropdown */}
+          <div className="sm:col-span-3">
+            <div className="relative">
+              <Users className="w-3.5 h-3.5 text-indigo-500 absolute left-2.5 top-2.5 pointer-events-none" />
               <select
-                value={sortBy}
-                onChange={(e) => handleSortFieldChange(e.target.value as SortField)}
-                aria-label="Sort inventory by"
-                className="w-full pl-8 pr-2 py-2 bg-blue-50/70 border border-blue-200/80 rounded-xl text-xs font-bold text-[#0078D4] focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#0078D4]"
+                value={selectedPhysician}
+                onChange={(e) => handlePhysicianChange(e.target.value)}
+                aria-label="Filter by Physician"
+                className={`w-full pl-8 pr-2 py-2 border rounded-xl text-xs font-bold focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#0078D4] ${
+                  selectedPhysician !== 'all'
+                    ? 'bg-indigo-50 border-indigo-200 text-indigo-700'
+                    : 'bg-gray-50 border-gray-200 text-gray-700'
+                }`}
               >
-                <option value="description">Sort: Product Name</option>
-                <option value="catalogNo">Sort: Catalog #</option>
-                <option value="category">Sort: Product Type</option>
-                <option value="quantityOnHand">Sort: On Hand</option>
-                <option value="parLevel">Sort: Par Level</option>
-                <option value="quantityOnOrder">Sort: Qty on Order</option>
-                <option value="manufacturer">Sort: Manufacturer</option>
-                <option value="area">Sort: Area (Zone)</option>
+                <option value="all">Physician: All</option>
+                {availablePhysicians.map((doc) => (
+                  <option key={doc} value={doc}>
+                    MD: {doc}
+                  </option>
+                ))}
               </select>
             </div>
+          </div>
 
-            <button
-              type="button"
-              onClick={() => setSortDir((prev) => (prev === 'asc' ? 'desc' : 'asc'))}
-              className="px-2.5 py-2 rounded-xl bg-blue-50/70 hover:bg-blue-100 border border-blue-200/80 text-[#0078D4] font-bold text-xs flex items-center gap-1 shrink-0 transition"
-              title={
-                sortDir === 'asc'
-                  ? 'Ascending (Low to High / A–Z)'
-                  : 'Descending (High to Low / Z–A)'
-              }
-              aria-label="Toggle sort direction"
-            >
-              {sortDir === 'asc' ? (
-                <>
-                  <ArrowUp className="w-3.5 h-3.5" />
-                  <span className="text-[11px]">Asc</span>
-                </>
-              ) : (
-                <>
-                  <ArrowDown className="w-3.5 h-3.5" />
-                  <span className="text-[11px]">Desc</span>
-                </>
-              )}
-            </button>
+          {/* Add Sort Priority Dropdown */}
+          <div className="sm:col-span-3">
+            <div className="relative">
+              <ArrowUpDown className="w-3.5 h-3.5 text-[#0078D4] absolute left-2.5 top-2.5 pointer-events-none" />
+              <select
+                value=""
+                onChange={(e) => {
+                  if (e.target.value) {
+                    handleAddSortRule(e.target.value as SortField);
+                  }
+                }}
+                aria-label="Add sort priority"
+                className="w-full pl-8 pr-2 py-2 bg-blue-50/70 border border-blue-200/80 rounded-xl text-xs font-bold text-[#0078D4] focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#0078D4]"
+              >
+                <option value="">+ Add Sort Priority...</option>
+                {(Object.keys(SORT_FIELD_LABELS) as SortField[]).map((field) => (
+                  <option key={field} value={field}>
+                    Sort: {SORT_FIELD_LABELS[field]}
+                  </option>
+                ))}
+              </select>
+            </div>
           </div>
         </div>
+
+        {/* Active Chained Sort Stack */}
+        <div className="flex items-center gap-1.5 flex-wrap pt-1 text-[11px]">
+          <span className="text-[10px] font-bold uppercase tracking-wider text-gray-400 mr-0.5">
+            Sort Order:
+          </span>
+          {sortChain.map((rule, idx) => (
+            <div
+              key={rule.field}
+              className="inline-flex items-center gap-1 pl-2.5 pr-1.5 py-1 rounded-full bg-blue-50 border border-blue-200 text-[#0078D4] font-bold"
+            >
+              <button
+                type="button"
+                onClick={() => handleFlipSortRule(rule.field)}
+                title="Click to flip Ascending / Descending"
+                className="inline-flex items-center gap-1 hover:underline"
+              >
+                <span className="text-[10px] text-blue-400">{idx + 1}.</span>
+                <span>{SORT_FIELD_LABELS[rule.field]}</span>
+                {rule.dir === 'asc' ? (
+                  <ArrowUp className="w-3 h-3" />
+                ) : (
+                  <ArrowDown className="w-3 h-3" />
+                )}
+              </button>
+              {sortChain.length > 1 && (
+                <button
+                  type="button"
+                  onClick={() => handleRemoveSortRule(rule.field)}
+                  title="Remove sort level"
+                  aria-label={`Remove ${SORT_FIELD_LABELS[rule.field]} sort`}
+                  className="p-0.5 rounded-full hover:bg-blue-200/60 text-blue-500 hover:text-red-600"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              )}
+            </div>
+          ))}
+        </div>
+
+        {/* Physician Timeframe Dropdown + Custom Date Range + Spend Summary */}
+        {selectedPhysician !== 'all' && (
+          <div className="p-3 rounded-xl bg-indigo-50/60 border border-indigo-200/80 space-y-2.5 text-xs">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div className="flex items-center gap-2 flex-wrap">
+                <div className="relative">
+                  <Calendar className="w-3.5 h-3.5 text-indigo-600 absolute left-2.5 top-2.5 pointer-events-none" />
+                  <select
+                    value={physicianTimeframe}
+                    onChange={(e) =>
+                      setPhysicianTimeframe(e.target.value as PhysicianTimeframe)
+                    }
+                    aria-label="Physician usage timeframe"
+                    className="pl-8 pr-3 py-1.5 bg-white border border-indigo-200 rounded-xl text-xs font-bold text-indigo-900 focus:outline-none focus:ring-2 focus:ring-[#0078D4]"
+                  >
+                    <option value="all">Timeframe: All Time</option>
+                    <option value="7">Last 7 Days</option>
+                    <option value="30">Last 30 Days</option>
+                    <option value="60">Last 60 Days</option>
+                    <option value="90">Last 90 Days</option>
+                    <option value="custom">Custom Date Range</option>
+                  </select>
+                </div>
+
+                {physicianTimeframe === 'custom' && (
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <input
+                      type="date"
+                      value={customStartDate}
+                      onChange={(e) => setCustomStartDate(e.target.value)}
+                      aria-label="Start date"
+                      className="px-2.5 py-1.5 bg-white border border-indigo-200 rounded-xl text-xs font-mono text-gray-800"
+                    />
+                    <span className="text-indigo-700 font-bold">to</span>
+                    <input
+                      type="date"
+                      value={customEndDate}
+                      onChange={(e) => setCustomEndDate(e.target.value)}
+                      aria-label="End date"
+                      className="px-2.5 py-1.5 bg-white border border-indigo-200 rounded-xl text-xs font-mono text-gray-800"
+                    />
+                  </div>
+                )}
+              </div>
+
+              <button
+                type="button"
+                onClick={() => handlePhysicianChange('all')}
+                className="text-indigo-700 hover:underline font-bold text-[11px]"
+              >
+                Clear Physician
+              </button>
+            </div>
+
+            {physicianSummary && (
+              <div className="pt-2 border-t border-indigo-200/70 flex items-center gap-4 flex-wrap text-indigo-950">
+                <span>
+                  Physician: <strong>{selectedPhysician}</strong>
+                </span>
+                <span>
+                  SKUs Used/Attempted: <strong>{physicianSummary.skuCount}</strong>
+                </span>
+                <span>
+                  Total Units: <strong>{physicianSummary.totalUnits}</strong>
+                </span>
+                <span>
+                  Est. Cost: <strong>{formatCurrency(physicianSummary.estSpend)}</strong>
+                </span>
+              </div>
+            )}
+          </div>
+        )}
 
         {hasActiveFilters && (
           <div className="flex items-center justify-between pt-1 text-[11px]">
@@ -509,58 +1284,118 @@ export const InventoryListView: React.FC<InventoryListViewProps> = ({
             const isLocated = locs.length > 0;
             const primaryLoc = locs[0];
             const stock = getStockStatus(supply.quantityOnHand, supply.parLevel);
+            const isSelected = selectedCatalogs.has(supply.catalogNo);
+
+            const catUpper = supply.catalogNo.trim().toUpperCase();
+            const docStats =
+              selectedPhysician !== 'all'
+                ? selectedPhysicianUsageByCat.get(catUpper) || null
+                : null;
+            const overallStats = totalUsageByCat.get(catUpper);
 
             return (
               <div
                 key={`${supply.catalogNo}-${idx}`}
-                className="bg-white rounded-2xl p-4 border border-gray-200/80 shadow-xs hover:border-blue-300 transition space-y-3"
+                onPointerDown={() => startLongPress(supply.catalogNo)}
+                onPointerUp={cancelLongPress}
+                onPointerLeave={cancelLongPress}
+                onClick={() => {
+                  if (selectionMode) {
+                    toggleSelectItem(supply.catalogNo);
+                  }
+                }}
+                className={`bg-white rounded-2xl p-4 border shadow-xs transition space-y-3 select-none ${
+                  isSelected
+                    ? 'border-[#0078D4] ring-2 ring-[#0078D4]/25 bg-blue-50/30'
+                    : 'border-gray-200/80 hover:border-blue-300'
+                }`}
               >
                 <div className="flex items-start justify-between gap-3">
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <span className="font-mono text-xs font-bold text-[#0078D4] bg-blue-50 px-2 py-0.5 rounded">
-                        {supply.catalogNo}
-                      </span>
-                      {supply.department && (
-                        <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-gray-100 text-gray-600">
-                          {supply.department}
+                  <div className="flex items-start gap-2.5 min-w-0">
+                    {selectionMode && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          toggleSelectItem(supply.catalogNo);
+                        }}
+                        className="mt-0.5 text-[#0078D4] shrink-0"
+                        aria-label="Select item"
+                      >
+                        {isSelected ? (
+                          <CheckSquare className="w-5 h-5" />
+                        ) : (
+                          <Square className="w-5 h-5 text-gray-400" />
+                        )}
+                      </button>
+                    )}
+
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="font-mono text-xs font-bold text-[#0078D4] bg-blue-50 px-2 py-0.5 rounded">
+                          {supply.catalogNo}
                         </span>
-                      )}
-                      {supply.category && (
-                        <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-100">
-                          {supply.category}
-                        </span>
-                      )}
-                      {supply.manufacturer && (
-                        <span className="text-[11px] font-medium text-gray-500">
-                          {supply.manufacturer}
-                        </span>
-                      )}
-                      {supply.isTrunkStock && (
-                        <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-slate-200 text-slate-800">
-                          Trunk Stock
-                        </span>
-                      )}
-                      {supply.hasNoLocation && (
-                        <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-slate-100 text-slate-600 border border-slate-200">
-                          No Location Queue
-                        </span>
+                        {supply.isResearch && (
+                          <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-purple-100 text-purple-800 border border-purple-200 inline-flex items-center gap-1">
+                            <FlaskConical className="w-2.5 h-2.5" />
+                            Research
+                          </span>
+                        )}
+                        {supply.isArchived && (
+                          <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-slate-200 text-slate-700">
+                            Archived
+                          </span>
+                        )}
+                        {supply.department && (
+                          <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-gray-100 text-gray-600">
+                            {supply.department}
+                          </span>
+                        )}
+                        {supply.category && (
+                          <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-100">
+                            {supply.category}
+                          </span>
+                        )}
+                        {supply.manufacturer && (
+                          <span className="text-[11px] font-medium text-gray-500">
+                            {supply.manufacturer}
+                          </span>
+                        )}
+                      </div>
+                      <h2
+                        onClick={(e) => {
+                          if (selectionMode) return;
+                          e.stopPropagation();
+                          handleOpenProductWithScrollSave(supply.catalogNo);
+                        }}
+                        className="font-bold text-gray-900 text-sm mt-1 cursor-pointer hover:text-[#0078D4] transition"
+                      >
+                        {supply.description}
+                      </h2>
+
+                      {/* Physician Usage Strip (Date + Used/Attempted + Total Usage) */}
+                      {docStats && (
+                        <div className="mt-1.5 flex items-center gap-2 flex-wrap text-[11px]">
+                          <span className="px-2 py-0.5 rounded-md bg-indigo-50 text-indigo-800 border border-indigo-200 font-bold">
+                            MD Usage: {docStats.totalQty}
+                            {docStats.attemptedQty > 0
+                              ? ` (${docStats.usedQty} used, ${docStats.attemptedQty} attempted)`
+                              : ''}
+                          </span>
+                          <span className="text-gray-600 font-mono">
+                            Date: <strong>{docStats.lastDate || '—'}</strong>
+                          </span>
+                          {overallStats && (
+                            <span className="text-gray-500">
+                              Total Item Usage: <strong>{overallStats.totalUsage}</strong>
+                            </span>
+                          )}
+                        </div>
                       )}
                     </div>
-                    <h2
-                      onClick={() => onOpenProduct(supply.catalogNo)}
-                      className="font-bold text-gray-900 text-sm mt-1 cursor-pointer hover:text-[#0078D4] transition"
-                    >
-                      {supply.description}
-                    </h2>
-                    {supply.alias && (
-                      <p className="text-xs text-gray-500 italic mt-0.5">
-                        Alias: {supply.alias}
-                      </p>
-                    )}
                   </div>
 
-                  {/* Stock & Order Metrics */}
+                  {/* Stock, Cost & Order Metrics */}
                   <div className="shrink-0 text-right space-y-1">
                     <span
                       className={`inline-block text-[11px] font-bold px-2.5 py-0.5 rounded-full border ${stock.badgeClass}`}
@@ -569,6 +1404,11 @@ export const InventoryListView: React.FC<InventoryListViewProps> = ({
                     </span>
                     <div className="flex items-center justify-end gap-2 text-[10px] text-gray-500 font-medium">
                       {supply.parLevel !== undefined && <span>Par: {supply.parLevel}</span>}
+                      {supply.unitCost !== undefined && (
+                        <span className="text-emerald-700 font-bold">
+                          ${Number(supply.unitCost).toFixed(2)}
+                        </span>
+                      )}
                       {(supply.quantityOnOrder ?? 0) > 0 && (
                         <span className="text-[#0078D4] font-bold">
                           On Order: {supply.quantityOnOrder}
@@ -578,58 +1418,148 @@ export const InventoryListView: React.FC<InventoryListViewProps> = ({
                   </div>
                 </div>
 
-                {/* Location Bar */}
+                {/* Compact Location & Action Icon Row */}
                 <div className="flex items-center justify-between gap-2 pt-2 border-t border-gray-100 text-xs">
-                  {isLocated && primaryLoc ? (
-                    <div className="flex items-center gap-1.5 text-emerald-800 truncate font-semibold">
-                      <MapPin className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                      <span className="truncate">{formatDynamicAddress(primaryLoc)}</span>
-                    </div>
-                  ) : (
-                    <div className="flex items-center gap-1 text-amber-700 font-semibold">
-                      <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
-                      <span>
-                        {supply.isTrunkStock
-                          ? 'Trunk Stock (No Default Location)'
-                          : supply.hasNoLocation
-                          ? 'Marked Has No Location (Admin Review)'
-                          : 'No Location Assigned'}
+                  <div className="min-w-0 flex-1">
+                    {isLocated && primaryLoc ? (
+                      <div className="flex items-center gap-1.5 text-emerald-800 truncate font-semibold">
+                        <MapPin className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                        <span className="truncate">{formatDynamicAddress(primaryLoc)}</span>
+                      </div>
+                    ) : (
+                      <span className="text-[11px] text-gray-400">
+                        {overallStats && overallStats.totalUsage > 0
+                          ? `Total Usage: ${overallStats.totalUsage}`
+                          : ''}
                       </span>
-                    </div>
-                  )}
+                    )}
+                  </div>
 
-                  <div className="flex items-center gap-2 shrink-0">
-                    {!isLocated && canManageLocations ? (
-                      <div className="flex items-center gap-1.5">
-                        {!supply.hasNoLocation && !supply.isTrunkStock && (
+                  <div
+                    className="flex items-center gap-1 shrink-0"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    {canManageLocations && (
+                      <>
+                        {!isLocated && (
                           <button
                             type="button"
-                            onClick={() =>
-                              updateSupply(supply.catalogNo, { hasNoLocation: true })
-                            }
-                            className="px-2.5 py-1.5 bg-gray-100 hover:bg-gray-200 text-gray-700 rounded-lg font-bold text-xs"
-                            title="Move out of Needs Location into Admin Review Queue"
+                            onClick={() => onAssignLocation(supply.catalogNo)}
+                            title="Map Location (No Location Assigned)"
+                            className="p-1.5 rounded-lg bg-amber-100 text-amber-700 hover:bg-amber-200 transition"
                           >
-                            No Location
+                            <MapPin className="w-4 h-4" />
                           </button>
                         )}
                         <button
-                          onClick={() => onAssignLocation(supply.catalogNo)}
-                          className="px-2.5 py-1.5 bg-amber-600 text-white rounded-lg font-bold text-xs hover:bg-amber-700 flex items-center gap-1"
+                          type="button"
+                          onClick={() =>
+                            updateSupply(supply.catalogNo, {
+                              hasNoLocation: !supply.hasNoLocation,
+                            })
+                          }
+                          title={
+                            supply.hasNoLocation
+                              ? 'Marked No Location (click to clear)'
+                              : 'Mark No Location'
+                          }
+                          className={`p-1.5 rounded-lg transition ${
+                            supply.hasNoLocation
+                              ? 'bg-slate-800 text-white'
+                              : 'bg-gray-100 text-gray-500 hover:bg-gray-200'
+                          }`}
                         >
-                          <Plus className="w-3 h-3" />
-                          <span>Map Location</span>
+                          <MapPinOff className="w-4 h-4" />
                         </button>
-                      </div>
-                    ) : (
-                      <button
-                        onClick={() => onOpenProduct(supply.catalogNo)}
-                        className="px-2.5 py-1.5 text-[#0078D4] hover:bg-blue-50 rounded-lg font-bold text-xs flex items-center gap-1"
-                      >
-                        <span>Details</span>
-                        <ArrowRight className="w-3.5 h-3.5" />
-                      </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            updateSupply(supply.catalogNo, {
+                              isTrunkStock: !supply.isTrunkStock,
+                            })
+                          }
+                          title={
+                            supply.isTrunkStock
+                              ? 'Trunk Stock: ON (click to remove)'
+                              : 'Mark as Trunk Stock'
+                          }
+                          className={`p-1.5 rounded-lg transition ${
+                            supply.isTrunkStock
+                              ? 'bg-slate-800 text-white'
+                              : 'bg-gray-100 text-gray-500 hover:bg-gray-200'
+                          }`}
+                        >
+                          <Truck className="w-4 h-4" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            updateSupply(supply.catalogNo, {
+                              isResearch: !supply.isResearch,
+                            })
+                          }
+                          title={
+                            supply.isResearch
+                              ? 'Research Item: ON (click to remove)'
+                              : 'Mark as Research Item'
+                          }
+                          className={`p-1.5 rounded-lg transition ${
+                            supply.isResearch
+                              ? 'bg-purple-600 text-white'
+                              : 'bg-gray-100 text-gray-500 hover:bg-purple-50 hover:text-purple-700'
+                          }`}
+                        >
+                          <FlaskConical className="w-4 h-4" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            updateSupply(supply.catalogNo, {
+                              nonBillable: !supply.nonBillable,
+                            })
+                          }
+                          title={
+                            supply.nonBillable
+                              ? 'Non-Billable: ON (click to remove)'
+                              : 'Mark as Non-Billable'
+                          }
+                          className={`p-1.5 rounded-lg transition ${
+                            supply.nonBillable
+                              ? 'bg-slate-900 text-amber-300'
+                              : 'bg-gray-100 text-gray-500 hover:bg-gray-200'
+                          }`}
+                        >
+                          <Ban className="w-4 h-4" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setSupplyArchived(supply.catalogNo, !supply.isArchived, 'manual_item')
+                          }
+                          title={
+                            supply.isArchived
+                              ? 'Archived (click to restore)'
+                              : 'Archive Item'
+                          }
+                          className={`p-1.5 rounded-lg transition ${
+                            supply.isArchived
+                              ? 'bg-red-600 text-white'
+                              : 'bg-gray-100 text-gray-500 hover:bg-red-50 hover:text-red-600'
+                          }`}
+                        >
+                          <Archive className="w-4 h-4" />
+                        </button>
+                      </>
                     )}
+
+                    <button
+                      type="button"
+                      onClick={() => handleOpenProductWithScrollSave(supply.catalogNo)}
+                      className="px-2 py-1.5 text-[#0078D4] hover:bg-blue-50 rounded-lg font-bold text-xs flex items-center gap-0.5"
+                    >
+                      <span>Details</span>
+                      <ArrowRight className="w-3.5 h-3.5" />
+                    </button>
                   </div>
                 </div>
               </div>

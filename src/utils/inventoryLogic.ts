@@ -114,6 +114,76 @@ export function getStockStatus(qty: number, par?: number): StockStatus {
 }
 
 /**
+ * Parses a date string (ISO or MM/DD/YYYY) to epoch ms, or null if missing/invalid.
+ */
+export function parseEventDateMs(dateStr?: string): number | null {
+  if (!dateStr || !dateStr.trim()) return null;
+  const trimmed = dateStr.trim();
+  const isoMatch = trimmed.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
+  if (isoMatch) {
+    const d = new Date(
+      Number(isoMatch[1]),
+      Number(isoMatch[2]) - 1,
+      Number(isoMatch[3])
+    );
+    return Number.isNaN(d.getTime()) ? null : d.getTime();
+  }
+  const parsed = new Date(trimmed);
+  return Number.isNaN(parsed.getTime()) ? null : parsed.getTime();
+}
+
+/**
+ * Returns true if an item has not been used, ordered, or received within the last 365 days
+ * (or has no recorded activity date across all three fields).
+ */
+export function isItemInactiveOver365Days(
+  supply: Pick<Supply, 'lastUsedDate' | 'lastOrderDate' | 'lastReceiptDate'>,
+  nowMs: number = Date.now()
+): boolean {
+  const candidates = [
+    parseEventDateMs(supply.lastUsedDate),
+    parseEventDateMs(supply.lastOrderDate),
+    parseEventDateMs(supply.lastReceiptDate),
+  ].filter((ms): ms is number => ms !== null);
+
+  if (candidates.length === 0) {
+    return true;
+  }
+
+  const mostRecentMs = Math.max(...candidates);
+  const cutoffMs = nowMs - 365 * 24 * 60 * 60 * 1000;
+  return mostRecentMs < cutoffMs;
+}
+
+/**
+ * Evaluates the 365-day auto-archive rule across a supply list.
+ * Items meeting the 365-day inactivity threshold are marked isArchived = true.
+ */
+export function applyAutoArchiveRule(
+  list: Supply[],
+  nowMs: number = Date.now()
+): { nextSupplies: Supply[]; newlyArchivedCount: number } {
+  let newlyArchivedCount = 0;
+  const archivedAtIso = new Date(nowMs).toISOString();
+
+  const nextSupplies = list.map((item) => {
+    if (item.isArchived) return item;
+    if (isItemInactiveOver365Days(item, nowMs)) {
+      newlyArchivedCount++;
+      return {
+        ...item,
+        isArchived: true,
+        archivedReason: 'auto_365d_inactive' as const,
+        archivedAt: archivedAtIso,
+      };
+    }
+    return item;
+  });
+
+  return { nextSupplies, newlyArchivedCount };
+}
+
+/**
  * Reads any uploaded .csv, .xlsx, or .xls File and converts it to CSV text in memory
  * so both QSight exports and Excel alias workbooks work seamlessly.
  */
@@ -136,7 +206,6 @@ export async function readSpreadsheetFileAsCSV(file: File): Promise<string> {
 
 /**
  * Combines multiple clinical aliases/nicknames for a single Catalog # without duplicates.
- * Preserves existing aliases when weekly spreadsheets or inline edits add new ones.
  */
 export function mergeAliasStrings(existing?: string, incoming?: string): string | undefined {
   const parts = [
@@ -218,6 +287,31 @@ export function deduplicateSupplies(list: Supply[]): Supply[] {
         epicCdm: existing.epicCdm || item.epicCdm,
         unitCost: existing.unitCost ?? item.unitCost,
         department: existing.department || item.department,
+        lastUsedDate:
+          existing.lastUsedDate && item.lastUsedDate
+            ? existing.lastUsedDate > item.lastUsedDate
+              ? existing.lastUsedDate
+              : item.lastUsedDate
+            : existing.lastUsedDate || item.lastUsedDate,
+        lastOrderDate:
+          existing.lastOrderDate && item.lastOrderDate
+            ? existing.lastOrderDate > item.lastOrderDate
+              ? existing.lastOrderDate
+              : item.lastOrderDate
+            : existing.lastOrderDate || item.lastOrderDate,
+        lastReceiptDate:
+          existing.lastReceiptDate && item.lastReceiptDate
+            ? existing.lastReceiptDate > item.lastReceiptDate
+              ? existing.lastReceiptDate
+              : item.lastReceiptDate
+            : existing.lastReceiptDate || item.lastReceiptDate,
+        dateFirstAdded:
+          existing.dateFirstAdded && item.dateFirstAdded
+            ? existing.dateFirstAdded < item.dateFirstAdded
+              ? existing.dateFirstAdded
+              : item.dateFirstAdded
+            : existing.dateFirstAdded || item.dateFirstAdded,
+        isArchived: Boolean(existing.isArchived && item.isArchived),
       });
     }
   }
@@ -236,8 +330,7 @@ export function sanitizeRawBarcode(rawScan: string): string {
 }
 
 /**
- * Strips FDA GUDID / manufacturer packaging suffixes (e.g. "PLS-1009/A" -> "PLS-1009", "D-1282-01-S" -> "D-1282-01")
- * so FDA catalog numbers align cleanly with QSight base catalog numbers.
+ * Strips FDA GUDID / manufacturer packaging suffixes.
  */
 export function normalizeCatalogBase(cat: string): string {
   return (cat || '')
@@ -249,7 +342,6 @@ export function normalizeCatalogBase(cat: string): string {
 
 /**
  * Strict alphanumeric normalizer for matching hydrated GUDID/barcode CAT#s against QSight records.
- * Strips hyphens, spaces, slashes, dots, and underscores and uppercases.
  */
 export function normalizeCatalogStrict(cat: string): string {
   return (cat || '')
@@ -350,12 +442,6 @@ export function toCore12Digits(digits: string): string {
   return clean;
 }
 
-/**
- * STRICT GTIN MATCHING (Prevents same-manufacturer prefix collisions):
- * - Returns 14 for an exact 14-digit GTIN match.
- * - Returns 12 for an exact 12-digit core match (digits 2–13, ignoring only packaging level digit 1 and check digit 14).
- * - Returns 0 for everything else (NO 11/12 fuzzy or substring matching).
- */
 export function scoreGTINMatch(scannedGtin: string, storedProductIdField?: string): number {
   if (!scannedGtin || !storedProductIdField) return 0;
 
@@ -428,7 +514,6 @@ export function resolveScannedSupply(
   const cleaned = parsedUdi.rawCleaned;
   const extractedGtin = parsedUdi.gtin;
 
-  // Pass 1: Strict GTIN match (Exact 14-digit first, then exact 12-digit core only)
   if (extractedGtin) {
     let exact14Match: Supply | undefined;
     let exactCore12Match: Supply | undefined;
@@ -460,7 +545,6 @@ export function resolveScannedSupply(
     }
   }
 
-  // Pass 2: Normalized Catalog # / REF match (handles hydrated CAT#s with hyphens, slashes, or leading zeros)
   const strippedLabelPrefix = cleaned
     .replace(/^(?:ref|cat(?:alog)?(?:\s*no\.?)?|model|reorder)\s*[:#.]*\s*/i, '')
     .trim();
@@ -497,7 +581,6 @@ export function resolveScannedSupply(
     };
   }
 
-  // Pass 3: GS1 AI (240) Additional Product Identification (Catalog/REF embedded in barcode)
   const ai240Match = cleaned.match(/\(240\)\s*([A-Za-z0-9\-_/]{3,24})/);
   if (ai240Match && ai240Match[1]) {
     const refCandidate = normalizeCatalogStrict(normalizeCatalogBase(ai240Match[1]));
@@ -527,13 +610,6 @@ export function resolveScannedSupply(
   };
 }
 
-/**
- * Pure structural text normalizer (zero hardcoded medical words):
- * - Separates attached numbers & letters ("110cm" -> "110 cm", "7fr" -> "7 fr", "6f" -> "6 f")
- * - Preserves decimal numbers intact ("0.035" -> "0.035" and also searchable as "035")
- * - Replaces hyphens/slashes/punctuation with spaces
- * - Collapses extra whitespace
- */
 export function normalizeSearchText(input: string): string {
   return (input || '')
     .toLowerCase()
@@ -578,9 +654,7 @@ function tokenMatchesBlob(
 
 /**
  * Dynamic Tokenized & Spacing-Agnostic Supply Search:
- * - Used across HomeView, FindProductView, InventoryListView, and ProductDetailView
- * - Matches ANY combination and order of words ("110 cm 7 fr pig tail" or "7fr 110cm pigtail")
- * - Searches across catalogNo, productId, description, alias (including multi-aliases), manufacturer, category, epicCdm, and notes
+ * Includes archived items so staff can still search historical/inactive supplies.
  */
 export function searchSupplies(supplies: Supply[], rawQuery: string): Supply[] {
   const trimmedRaw = (rawQuery || '').trim();
@@ -607,12 +681,10 @@ export function searchSupplies(supplies: Supply[], rawQuery: string): Supply[] {
 
     let score = 0;
 
-    // 1. Direct UDI / GTIN Barcode Match
     if (extractedGtin && areGTINsEquivalent(extractedGtin, s.productId)) {
       score += 200;
     }
 
-    // 2. Direct Catalog # / REF Match
     const compactCat = normalizeCatalogStrict(catBaseLower);
     const compactSanitized = normalizeCatalogStrict(sanitizedRef);
 
@@ -630,7 +702,6 @@ export function searchSupplies(supplies: Supply[], rawQuery: string): Supply[] {
       score += 80;
     }
 
-    // 3. Dynamic Tokenized & Spacing-Agnostic Match across all supply metadata & aliases
     if (queryTokens.length > 0) {
       const normalizedDesc = normalizeSearchText(s.description);
       const compactDesc = normalizedDesc.replace(/\s+/g, '');

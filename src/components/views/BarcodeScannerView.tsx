@@ -58,10 +58,6 @@ interface ExtendedMediaTrackCapabilities extends MediaTrackCapabilities {
   focusDistance?: { min: number; max: number; step: number };
 }
 
-/**
- * Queries the FDA AccessGUDID API via our Express proxy (/api/udi-lookup/:gtin)
- * to resolve an individual sterile pouch (01) GTIN to its manufacturer Catalog Number.
- */
 async function lookupGtinInFdaGudid(gtin: string): Promise<{
   catalogNo?: string;
   versionModelNumber?: string;
@@ -132,7 +128,6 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
   const [manualInput, setManualInput] = useState('');
   const [isResolvingGudid, setIsResolvingGudid] = useState(false);
 
-  // Hardware Camera Controls
   const [zoomRange, setZoomRange] = useState<{ min: number; max: number; step: number } | null>(
     null
   );
@@ -159,29 +154,11 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
   );
   const [scannerRestartKey, setScannerRestartKey] = useState(0);
 
-  // Manual Add from FDA GUDID inline form state (#6)
   const [showManualAddForm, setShowManualAddForm] = useState(false);
   const [newCatNo, setNewCatNo] = useState('');
   const [newDesc, setNewDesc] = useState('');
   const [newMfg, setNewMfg] = useState('');
   const [newQty, setNewQty] = useState('0');
-
-  const sampleBarcodes = [
-    {
-      label: 'Merit Prelude SNAP 9Fr Pouch (PLS-1009)',
-      code: '01008844504680121729082510I3284767',
-      dept: 'EP',
-    },
-    {
-      label: 'Terumo Pinnacle 5Fr (RSS501 - 14-digit GTIN)',
-      code: '01003897010072431728103110LOT99',
-      dept: 'EP / Cath',
-    },
-    { label: 'Farawave PFA Catheter', code: 'M004FARAWAVE31', dept: 'EP' },
-    { label: 'Cryoballoon 28mm', code: 'AFAPRO28', dept: 'EP' },
-    { label: 'HD Grid SE Catheter', code: 'D133602', dept: 'EP' },
-    { label: 'Watchman FLX 27mm', code: 'WFLX27', dept: 'EP' },
-  ];
 
   const linkableCandidates = useMemo(() => {
     if (linkSearchQuery.trim()) {
@@ -269,7 +246,6 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
       pauseProcessingRef.current = true;
       setShowManualAddForm(false);
 
-      // Step 1: 0ms Strict Local Match (exact 14-digit GTIN, exact 12-digit core, or normalized CAT#)
       const resolved = resolveScannedSupply(suppliesRef.current, cleanRaw);
       if (resolved.supply) {
         setScanningStatus(
@@ -281,7 +257,6 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
         return;
       }
 
-      // Step 2: Automatic FDA AccessGUDID Lookup for sterile pouches whose GTIN differs from outer Box GTIN
       if (resolved.extractedGtin) {
         setIsResolvingGudid(true);
         setScanningStatus(`Resolving UDI ${resolved.extractedGtin} via FDA GUDID...`);
@@ -296,7 +271,6 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
             ...(gudidInfo.packageDIs || []),
           ].filter(Boolean) as string[];
 
-          // Try strict normalized lookup for every hydrated GUDID code
           for (const code of candidateCodes) {
             const matchByGudid = resolveScannedSupply(suppliesRef.current, code);
             if (matchByGudid.supply) {
@@ -309,7 +283,6 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
             }
           }
 
-          // Fallback: if GUDID hydrated a catalogNo, check tokenized search for exact single hit
           if (gudidInfo.catalogNo) {
             const fuzzyHits = searchSupplies(suppliesRef.current, gudidInfo.catalogNo);
             if (fuzzyHits.length === 1) {
@@ -347,7 +320,6 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
         }
       }
 
-      // Step 3: Offline fallback — log failed scan & show linker / manual add
       logFailedScan(cleanRaw, resolved.extractedGtin);
 
       setUnmappedScan({
@@ -715,7 +687,6 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
         </div>
       </div>
 
-      {/* Loading Indicator during automatic FDA GUDID lookup */}
       {isResolvingGudid && (
         <div className="p-4 rounded-2xl bg-blue-50 border border-blue-200 flex items-center gap-3 text-xs text-[#0078D4] font-bold animate-pulse">
           <Loader2 className="w-4 h-4 animate-spin shrink-0" />
@@ -723,7 +694,6 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
         </div>
       )}
 
-      {/* Parsed UDI Breakdown + Offline Fallback Linker + Manual Add from GUDID */}
       {unmappedScan && !isResolvingGudid && (
         <div className="p-4 rounded-2xl bg-amber-50 border-2 border-amber-300 space-y-3 text-xs animate-in fade-in">
           <div className="flex items-start gap-2.5 text-amber-950">
@@ -789,7 +759,6 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
                 )}
               </div>
 
-              {/* Inline Manual Add Form (Pre-filled from FDA GUDID) */}
               {showManualAddForm && (
                 <form
                   onSubmit={handleSaveManualGudidItem}
@@ -879,7 +848,8 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
                     </span>
                   </label>
                   <span className="text-[11px] font-semibold text-amber-800">
-                    {linkableCandidates.length} matching item{linkableCandidates.length === 1 ? '' : 's'}
+                    {linkableCandidates.length} matching item
+                    {linkableCandidates.length === 1 ? '' : 's'}
                   </span>
                 </div>
 
@@ -941,7 +911,7 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
               onClick={() => {
                 navigator.clipboard?.writeText(unmappedScan.gtin || unmappedScan.normalized);
               }}
-              className="px-3 py-2 bg-white border border-amber-300 text-amber-900 font-bold rounded-xl hover:bg-amber-100"
+              className="px-3.5 py-2 bg-white border border-amber-300 text-amber-900 font-bold rounded-xl hover:bg-amber-100"
             >
               Copy GTIN ({unmappedScan.gtin || unmappedScan.normalized})
             </button>
@@ -949,7 +919,6 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
         </div>
       )}
 
-      {/* Iframe Warning Banner */}
       {(isInIframe || cameraError) && (
         <div className="p-3.5 rounded-2xl bg-blue-50 border border-blue-200 flex items-center justify-between gap-3 text-xs">
           <p className="text-blue-900 font-medium">
@@ -998,7 +967,6 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
           </div>
         )}
 
-        {/* Top Floating Hardware Controls */}
         {cameraActive && !cameraError && (
           <div
             onClick={(e) => e.stopPropagation()}
@@ -1046,7 +1014,6 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
           </div>
         )}
 
-        {/* Target Overlay */}
         <div className="absolute inset-0 pointer-events-none flex flex-col items-center justify-center p-4">
           <div
             className={`w-11/12 max-w-md h-28 border-2 rounded-2xl relative transition-all duration-200 ${
@@ -1072,7 +1039,6 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
         </div>
       </div>
 
-      {/* Step-Back Macro Zoom Bar */}
       {cameraActive && zoomRange && (
         <div className="bg-white rounded-2xl p-3.5 border border-gray-200/80 shadow-xs space-y-2">
           <div className="flex items-center justify-between text-xs">
@@ -1140,39 +1106,6 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
             <ArrowRight className="w-3.5 h-3.5" />
           </button>
         </form>
-      </div>
-
-      {/* Simulated Quick-Scan Test Barcodes */}
-      <div className="bg-white rounded-2xl p-4 border border-gray-200/80 shadow-xs space-y-3">
-        <div className="flex items-center justify-between">
-          <h2 className="text-xs font-bold uppercase text-gray-500 tracking-wider flex items-center gap-1.5">
-            <Sparkles className="w-3.5 h-3.5 text-amber-500" />
-            Quick Test Barcodes (1-Tap Simulation)
-          </h2>
-          <span className="text-[11px] text-gray-400 font-medium">Tap to simulate scan</span>
-        </div>
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-          {sampleBarcodes.map((item) => (
-            <button
-              key={item.code}
-              onClick={() => void processScannedCode(item.code)}
-              className="p-3 text-left rounded-xl bg-gray-50 hover:bg-blue-50 border border-gray-200/70 hover:border-blue-200 transition group flex items-center justify-between gap-2"
-            >
-              <div className="min-w-0">
-                <div className="flex items-center gap-1.5">
-                  <span className="font-mono text-xs font-bold text-[#0078D4] group-hover:underline truncate">
-                    {item.code}
-                  </span>
-                  <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-gray-200/60 text-gray-600 shrink-0">
-                    {item.dept}
-                  </span>
-                </div>
-                <p className="text-xs font-medium text-gray-700 truncate mt-0.5">{item.label}</p>
-              </div>
-              <ArrowRight className="w-4 h-4 text-gray-300 group-hover:text-[#0078D4] group-hover:translate-x-0.5 transition shrink-0" />
-            </button>
-          ))}
-        </div>
       </div>
     </div>
   );

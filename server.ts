@@ -531,7 +531,9 @@ Return ONLY valid JSON (no markdown):
   const httpServer = http.createServer(app);
 
   const isProd =
-    process.env.NODE_ENV === 'production' &&
+    (process.env.NODE_ENV === 'production' ||
+      process.env.npm_lifecycle_event === 'start' ||
+      Boolean(process.env.K_SERVICE)) &&
     fs.existsSync(path.resolve(process.cwd(), 'dist'));
 
   if (!isProd) {

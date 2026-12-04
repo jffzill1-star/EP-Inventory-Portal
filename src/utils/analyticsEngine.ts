@@ -2,59 +2,96 @@ import {
   Supply,
   SupplyLocation,
   AnalyticsState,
-  LotSummary,
-  StockedInstantAddEvent,
   TransactionWasteEvent,
 } from '../types/inventory';
+import { getStockStatus } from './inventoryLogic';
 import { formatDynamicAddress } from './locationFormatter';
+
+export type BurnHorizon = '5d' | '30d' | '60d' | '90d';
 
 export interface HeatMapDayCell {
   date: string;
   used: number;
-  received: number;
-  source: 'exact' | 'inferred';
   pctOfPar: number;
   isAdjustment: boolean;
 }
 
-export interface HeatMapRow {
+export interface HeatMapItemRow {
   catalogNo: string;
   description: string;
-  parLevel: number;
+  department?: string;
   onHand: number;
-  onOrder: number;
-  totalBurn: number;
+  parLevel: number;
   avgDailyBurn: number;
+  totalBurn: number;
+  periodBurnEst: number;
+  trendDirection: 'up' | 'down' | 'flat';
   days: HeatMapDayCell[];
 }
 
-export interface DosRiskItem {
+export interface WatchlistItem {
   supply: Supply;
+  totalUsage: number;
   avgDailyBurn: number;
-  daysOfSupply: number;
-  effectiveOnHand: number;
-  effectiveDos: number;
-  bucket: 'unprotected' | 'waiting_vendor' | 'watch';
-  staleOrderDays: number;
-  isCaseStopper: boolean;
-  isRgCritical: boolean;
-  expiring30dQty: number;
+  isUnprotected: boolean;
+  reason: string;
 }
 
-export interface VelocitySpikeItem {
+export interface HuddleCriticalItem {
   supply: Supply;
-  recentDailyBurn: number;
-  baselineDailyBurn: number;
-  spikeRatio: number;
+  unitCost: number;
+  totalUsage: number;
+  avgDailyBurn: number;
+  coUsedWith: string[];
+  linkedPhysicians: string[];
+  belowParRatio?: number;
+}
+
+export interface PhysicianForecastSupply {
+  catalogNo: string;
+  description: string;
+  onHand: number;
+  parLevel: number;
+  unitCost: number;
+  avgQtyPerSession: number;
+  isLow: boolean;
+}
+
+export interface PhysicianForecastEntry {
+  name: string;
+  historicalDaysCount: number;
+  topSupplies: PhysicianForecastSupply[];
+}
+
+export interface DayPhysicianForecast {
+  dayName: string;
+  physicians: PhysicianForecastEntry[];
 }
 
 export interface ParDriftItem {
   supply: Supply;
   currentPar: number;
-  peak5DayBurn: number;
   recommendedPar: number;
+  delta: number;
   status: 'under_par' | 'over_par';
   reason: string;
+}
+
+export interface StaleBackorderItem {
+  supply: Supply;
+  staleOrderDays: number;
+  lastSnapshotDate: string;
+}
+
+export interface EnrichedWasteEvent extends TransactionWasteEvent {
+  id: string;
+  correlatedSupplies: {
+    catalogNo: string;
+    description: string;
+    transactionType: string;
+    qty: number;
+    isWaste: boolean;
+  }[];
 }
 
 export interface RgBundleMismatch {
@@ -67,17 +104,47 @@ export interface RgBundleMismatch {
 
 export interface GhostLotItem {
   supply: Supply;
-  issue: 'missing_lot' | 'expired_only' | 'no_lot_record';
+  kind: 'expired_only' | 'missing_lot_data' | 'qty_mismatch';
   detail: string;
 }
 
-export interface LoanerBalanceItem {
+export interface LoanerSummaryItem {
   catalogNo: string;
   description: string;
-  loanedOut: number;
-  returned: number;
   netOut: number;
   lastDate: string;
+}
+
+export interface HygieneQueueItem {
+  supply: Supply;
+  missingLocation: boolean;
+  missingGtin: boolean;
+  overcrowdedSpot: boolean;
+}
+
+export interface ExpiringPullItem {
+  id: string;
+  catalogNo: string;
+  description: string;
+  lotNo: string;
+  expirationDate: string;
+  daysUntilExp: number;
+  isExpired: boolean;
+  qty: number;
+  unitCost: number;
+  estValue: number;
+  area: string;
+  asset: string;
+  fullAddress: string;
+}
+
+export interface ExpiringPullGroup {
+  groupKey: string;
+  area: string;
+  asset: string;
+  totalUnits: number;
+  totalValue: number;
+  items: ExpiringPullItem[];
 }
 
 export interface ValuationGroup {
@@ -87,691 +154,875 @@ export interface ValuationGroup {
   totalValue: number;
 }
 
-export interface HygieneItem {
-  supply: Supply;
-  missingLocation: boolean;
-  missingGtin: boolean;
-  missingCdm: boolean;
-  overcrowdedSpot?: string;
-}
-
-export interface ExpiringPullItem {
-  id: string; // catalogNo::lotNo
-  catalogNo: string;
-  description: string;
-  lotNo: string;
-  expirationDate: string;
-  daysUntilExp: number;
-  qty: number;
-  estValue: number;
-  area: string;
-  asset: string;
-  fullAddress: string;
-  isExpired: boolean;
-}
-
-export interface ExpiringPullGroup {
-  groupKey: string;
-  area: string;
-  asset: string;
-  items: ExpiringPullItem[];
-  totalUnits: number;
-  totalValue: number;
-}
-
 export interface AnalyticsReportBundle {
-  morningHuddleCritical: DosRiskItem[];
-  dosDangerZone: DosRiskItem[];
-  velocitySpikes: VelocitySpikeItem[];
-  fridayCliffItems: DosRiskItem[];
-  isLateWeek: boolean;
-
+  totalInventoryValue: number;
+  lowStockCount: number;
+  caseStopperLowCount: number;
+  rgCriticalLowCount: number;
+  unlocatedActiveCount: number;
+  expiring60dUnits: number;
+  expiring60dValue: number;
+  wasteTotals: {
+    damagedCost: number;
+    damagedQty: number;
+    attemptedCost: number;
+    attemptedQty: number;
+    openedNotUsedCost: number;
+    openedNotUsedQty: number;
+    grandTotalCost: number;
+  };
   heatMapDates: string[];
-  heatMapRows: HeatMapRow[];
-  staleBackorders: DosRiskItem[];
-  parDriftItems: ParDriftItem[];
-  expiringRunwayItems: {
-    supply: Supply;
-    lot: LotSummary;
-    effectiveOnHand: number;
-  }[];
+  heatMapRows: HeatMapItemRow[];
+  highUsageWatch: WatchlistItem[];
+  lowUsageWatch: WatchlistItem[];
+  highLowWatchlist: WatchlistItem[];
+  morningHuddleCritical: HuddleCriticalItem[];
+  huddleExpiring30dPulls: ExpiringPullItem[];
+  todayPhysicianForecast: DayPhysicianForecast | null;
+  upcomingPhysicianForecasts: DayPhysicianForecast[];
   expiringPullGroups: ExpiringPullGroup[];
   expiringPullTotalUnits: number;
   expiringPullTotalValue: number;
-
-  stockedInstantAdds: StockedInstantAddEvent[];
+  parDriftItems: ParDriftItem[];
+  staleBackorders: StaleBackorderItem[];
+  wasteEvents: EnrichedWasteEvent[];
   rgBundleMismatches: RgBundleMismatch[];
+  stockedInstantAdds: AnalyticsState['transactionRollups'][number]['stockedInstantAdds'];
   ghostLots: GhostLotItem[];
-  wasteEvents: TransactionWasteEvent[];
-  wasteTotals: {
-    openedNotUsedQty: number;
-    openedNotUsedCost: number;
-    attemptedQty: number;
-    attemptedCost: number;
-    damagedQty: number;
-    damagedCost: number;
-    grandTotalCost: number;
-  };
-  unreturnedLoaners: LoanerBalanceItem[];
-
-  totalInventoryValue: number;
-  valuationByArea: ValuationGroup[];
-  valuationByManufacturer: ValuationGroup[];
-  dormantStock: { supply: Supply; value: number }[];
-  hygieneQueue: HygieneItem[];
+  unreturnedLoaners: LoanerSummaryItem[];
+  hygieneQueue: HygieneQueueItem[];
   barcodeReadinessGaps: Supply[];
   failedScanCount: number;
-
+  valuationByArea: ValuationGroup[];
+  valuationByDept: ValuationGroup[];
   epHubConnected: boolean;
   orphanedSupplies: Supply[];
 }
 
-const REPLENISHMENT_LEAD_DAYS = 3;
+function getSupplyUnitCost(
+  s: Supply,
+  analytics: AnalyticsState
+): number {
+  const key = s.catalogNo.trim().toUpperCase();
+  return (
+    s.unitCost ??
+    analytics.lotSummaries[key]?.unitPrice ??
+    analytics.usagePacing?.[key]?.unitPrice ??
+    0
+  );
+}
+
+function isUnder50PctPar(s: Supply): boolean {
+  if (s.nonBillable) return false;
+  const par = s.parLevel ?? 0;
+  if (par <= 0) return false;
+  return (s.quantityOnHand || 0) <= par * 0.5;
+}
 
 export function computeAnalyticsReports(
   supplies: Supply[],
   locations: SupplyLocation[],
   analytics: AnalyticsState,
   globalFilter: 'all' | 'case_stoppers' | 'rg_critical' = 'all',
-  pullHorizonDays: 30 | 60 | 90 = 60
+  pullHorizonDays: 30 | 60 | 90 = 60,
+  burnHorizon: BurnHorizon = '5d'
 ): AnalyticsReportBundle {
-  const filteredSupplies = supplies.filter((s) => {
+  const activeSupplies = supplies.filter((s) => !s.isArchived);
+  const supplyByCat = new Map<string, Supply>();
+  activeSupplies.forEach((s) => supplyByCat.set(s.catalogNo.trim().toUpperCase(), s));
+
+  const locsByCat = new Map<string, SupplyLocation[]>();
+  const spotCounts = new Map<string, number>();
+  locations.forEach((loc) => {
+    if (!loc.active) return;
+    const key = loc.catalogNo.trim().toUpperCase();
+    const list = locsByCat.get(key) || [];
+    list.push(loc);
+    locsByCat.set(key, list);
+
+    const spotKey = `${loc.area.toLowerCase()}|${loc.asset.toLowerCase()}|${(
+      loc.section || ''
+    ).toLowerCase()}|${(loc.storageType || '').toLowerCase()}|${(
+      loc.storageNumber || ''
+    ).toLowerCase()}|${(loc.position || '').toLowerCase()}`;
+    spotCounts.set(spotKey, (spotCounts.get(spotKey) || 0) + 1);
+  });
+
+  const matchesGlobal = (s: Supply): boolean => {
     if (globalFilter === 'case_stoppers') return s.criticalityTier === 'vital';
     if (globalFilter === 'rg_critical') return Boolean(s.rgCritical);
     return true;
-  });
+  };
 
-  const supplyByCat = new Map<string, Supply>();
-  filteredSupplies.forEach((s) => supplyByCat.set(s.catalogNo.trim().toUpperCase(), s));
+  const filteredSupplies = activeSupplies.filter(matchesGlobal);
 
-  const allSupplyByCat = new Map<string, Supply>();
-  supplies.forEach((s) => allSupplyByCat.set(s.catalogNo.trim().toUpperCase(), s));
-
-  const activeLocsByCat = new Map<string, SupplyLocation[]>();
-  const addressCounts = new Map<string, number>();
-
-  locations.forEach((loc) => {
-    if (!loc.active) return;
-    const catKey = loc.catalogNo.trim().toUpperCase();
-    const list = activeLocsByCat.get(catKey) || [];
-    list.push(loc);
-    activeLocsByCat.set(catKey, list);
-
-    const addr = formatDynamicAddress(loc);
-    if (addr && addr !== 'Unassigned') {
-      addressCounts.set(addr, (addressCounts.get(addr) || 0) + 1);
-    }
-  });
-
-  const rollups = [...analytics.transactionRollups].sort((a, b) => a.date.localeCompare(b.date));
-  const snapshots = [...analytics.snapshots].sort((a, b) => a.date.localeCompare(b.date));
-
-  const useExactTx = rollups.length > 0;
-  const heatMapDates = useExactTx
-    ? rollups.slice(-5).map((r) => r.date)
-    : snapshots.slice(-5).map((s) => s.date);
-
-  const rollupByDate = new Map(rollups.map((r) => [r.date, r]));
-  const snapByDate = new Map(snapshots.map((s) => [s.date, s]));
-
-  const staleOrderDaysByCat = new Map<string, number>();
-  if (snapshots.length >= 2) {
-    for (const s of filteredSupplies) {
-      if (s.isTrunkStock) continue;
-      const catKey = s.catalogNo.trim().toUpperCase();
-      if ((s.quantityOnOrder || 0) <= 0) continue;
-      let streak = 0;
-      let prevOrder: number | null = null;
-      for (let i = snapshots.length - 1; i >= 0; i--) {
-        const entry = snapshots[i].items[catKey];
-        if (!entry || entry.qtyOnOrder <= 0) break;
-        if (prevOrder === null || entry.qtyOnOrder === prevOrder) {
-          streak++;
-          prevOrder = entry.qtyOnOrder;
-        } else {
-          break;
-        }
-      }
-      staleOrderDaysByCat.set(catKey, streak);
-    }
-  }
-
-  const heatMapRows: HeatMapRow[] = [];
-  const burnStatsByCat = new Map<
-    string,
-    { avgDailyBurn: number; recentBurn: number; total5DayBurn: number; daysWithBurn: number }
-  >();
+  let totalInventoryValue = 0;
+  let lowStockCount = 0;
+  let caseStopperLowCount = 0;
+  let rgCriticalLowCount = 0;
+  let unlocatedActiveCount = 0;
 
   for (const s of filteredSupplies) {
-    const catKey = s.catalogNo.trim().toUpperCase();
-    const par = s.parLevel && s.parLevel > 0 ? s.parLevel : Math.max(1, s.quantityOnHand || 1);
-    const cells: HeatMapDayCell[] = [];
-    let totalBurn = 0;
-    let daysWithBurn = 0;
+    const unitPrice = getSupplyUnitCost(s, analytics);
+    totalInventoryValue += (s.quantityOnHand || 0) * unitPrice;
 
-    for (let i = 0; i < heatMapDates.length; i++) {
-      const d = heatMapDates[i];
-      let used = 0;
-      let received = 0;
-      let source: 'exact' | 'inferred' = 'exact';
-      let isAdjustment = false;
-
-      if (useExactTx) {
-        const dayTx = rollupByDate.get(d)?.items[catKey];
-        used = dayTx?.used || 0;
-        received = dayTx?.added || 0;
-        source = 'exact';
-      } else {
-        source = 'inferred';
-        if (i > 0) {
-          const prevSnap = snapByDate.get(heatMapDates[i - 1])?.items[catKey];
-          const currSnap = snapByDate.get(d)?.items[catKey];
-          if (prevSnap && currSnap) {
-            received = Math.max(0, (prevSnap.qtyOnOrder || 0) - (currSnap.qtyOnOrder || 0));
-            const rawUsage = prevSnap.qty + received - currSnap.qty;
-            if (rawUsage < 0) {
-              used = 0;
-              isAdjustment = true;
-            } else {
-              used = rawUsage;
-            }
-          }
-        }
-      }
-
-      if (used > 0) daysWithBurn++;
-      totalBurn += used;
-
-      cells.push({
-        date: d,
-        used,
-        received,
-        source,
-        pctOfPar: par > 0 ? Math.round((used / par) * 100) : 0,
-        isAdjustment,
-      });
+    const st = getStockStatus(s.quantityOnHand, s.parLevel);
+    const isLow = st.status === 'low' || st.status === 'critical';
+    if (isLow) {
+      lowStockCount++;
+      if (s.criticalityTier === 'vital') caseStopperLowCount++;
+      if (s.rgCritical) rgCriticalLowCount++;
     }
 
-    const activeDays = Math.max(
-      1,
-      useExactTx ? heatMapDates.length : Math.max(1, heatMapDates.length - 1)
-    );
-    const avgDailyBurn = totalBurn / activeDays;
-
-    const last2 = cells.slice(-2);
-    const recentBurn =
-      last2.length > 0 ? last2.reduce((acc, c) => acc + c.used, 0) / last2.length : 0;
-
-    burnStatsByCat.set(catKey, {
-      avgDailyBurn,
-      recentBurn,
-      total5DayBurn: totalBurn,
-      daysWithBurn,
-    });
-
-    if (!s.isTrunkStock && (totalBurn > 0 || (s.quantityOnOrder || 0) > 0)) {
-      heatMapRows.push({
-        catalogNo: s.catalogNo,
-        description: s.description,
-        parLevel: s.parLevel ?? 0,
-        onHand: s.quantityOnHand,
-        onOrder: s.quantityOnOrder ?? 0,
-        totalBurn,
-        avgDailyBurn: Number(avgDailyBurn.toFixed(2)),
-        days: cells,
-      });
+    const hasLoc = (locsByCat.get(s.catalogNo.trim().toUpperCase()) || []).length > 0;
+    if (!hasLoc && !s.isTrunkStock && !s.hasNoLocation) {
+      unlocatedActiveCount++;
     }
   }
 
-  heatMapRows.sort((a, b) => b.totalBurn - a.totalBurn);
-
-  const dosDangerZone: DosRiskItem[] = [];
-  const staleBackorders: DosRiskItem[] = [];
-  const velocitySpikes: VelocitySpikeItem[] = [];
-  const fridayCliffItems: DosRiskItem[] = [];
-  const parDriftItems: ParDriftItem[] = [];
-
-  for (const s of filteredSupplies) {
-    // Skip rep-supplied / trunk stock items from stockout, huddle, spike, and par alerts
-    if (s.isTrunkStock) continue;
-
-    const catKey = s.catalogNo.trim().toUpperCase();
-    const burn = burnStatsByCat.get(catKey);
-    const avgDailyBurn = burn?.avgDailyBurn || 0;
-    const lotInfo = analytics.lotSummaries[catKey];
-    const expiring30dQty = (lotInfo?.expiringWithin30DaysQty || 0) + (lotInfo?.expiredQty || 0);
-    const effectiveOnHand = Math.max(0, s.quantityOnHand - expiring30dQty);
-    const staleDays = staleOrderDaysByCat.get(catKey) || 0;
-
-    const daysOfSupply =
-      avgDailyBurn > 0 ? Number((s.quantityOnHand / avgDailyBurn).toFixed(1)) : 999;
-    const effectiveDos =
-      avgDailyBurn > 0 ? Number((effectiveOnHand / avgDailyBurn).toFixed(1)) : 999;
-
-    const isCaseStopper = s.criticalityTier === 'vital';
-    const isRgCritical = Boolean(s.rgCritical);
-    const hasOrder = (s.quantityOnOrder || 0) > 0;
-
-    const riskItem: DosRiskItem = {
-      supply: s,
-      avgDailyBurn: Number(avgDailyBurn.toFixed(2)),
-      daysOfSupply,
-      effectiveOnHand,
-      effectiveDos,
-      bucket: !hasOrder ? 'unprotected' : staleDays >= 3 ? 'waiting_vendor' : 'watch',
-      staleOrderDays: staleDays,
-      isCaseStopper,
-      isRgCritical,
-      expiring30dQty,
-    };
-
-    const lowVsPar =
-      s.parLevel && s.parLevel > 0 && s.quantityOnHand <= Math.max(1, s.parLevel * 0.3);
-    if (
-      (avgDailyBurn > 0 && effectiveDos <= REPLENISHMENT_LEAD_DAYS) ||
-      (s.quantityOnHand <= 2 && lowVsPar)
-    ) {
-      dosDangerZone.push(riskItem);
-    }
-
-    if (hasOrder && staleDays >= 3) {
-      staleBackorders.push(riskItem);
-    }
-
-    if (
-      burn &&
-      burn.recentBurn >= 2 &&
-      burn.avgDailyBurn > 0 &&
-      burn.recentBurn / burn.avgDailyBurn >= 1.75
-    ) {
-      velocitySpikes.push({
-        supply: s,
-        recentDailyBurn: Number(burn.recentBurn.toFixed(1)),
-        baselineDailyBurn: Number(burn.avgDailyBurn.toFixed(1)),
-        spikeRatio: Number((burn.recentBurn / burn.avgDailyBurn).toFixed(1)),
-      });
-    }
-
-    if (avgDailyBurn >= 1 && s.quantityOnHand < avgDailyBurn * 2) {
-      fridayCliffItems.push(riskItem);
-    }
-
-    if (s.parLevel && s.parLevel > 0 && burn) {
-      const recommended = Math.ceil(burn.total5DayBurn + avgDailyBurn * 2);
-      if (burn.total5DayBurn > 0 && recommended > s.parLevel * 1.25) {
-        parDriftItems.push({
-          supply: s,
-          currentPar: s.parLevel,
-          peak5DayBurn: burn.total5DayBurn,
-          recommendedPar: recommended,
-          status: 'under_par',
-          reason: `5-day burn (${burn.total5DayBurn}) + buffer exceeds Par (${s.parLevel})`,
-        });
-      } else if (burn.total5DayBurn === 0 && s.quantityOnHand >= s.parLevel * 2 && s.parLevel >= 6) {
-        parDriftItems.push({
-          supply: s,
-          currentPar: s.parLevel,
-          peak5DayBurn: 0,
-          recommendedPar: Math.max(2, Math.ceil(s.parLevel * 0.5)),
-          status: 'over_par',
-          reason: `Zero recent movement with ${s.quantityOnHand} on hand`,
-        });
-      }
-    }
-  }
-
-  dosDangerZone.sort((a, b) => {
-    if (a.isCaseStopper !== b.isCaseStopper) return a.isCaseStopper ? -1 : 1;
-    return a.effectiveDos - b.effectiveDos;
-  });
-
-  const morningHuddleCritical = dosDangerZone.filter(
-    (d) => d.isCaseStopper || d.effectiveDos <= 2 || d.supply.quantityOnHand === 0
-  );
-
-  // Build Expiration Pull / Sweep Sheet grouped by Area + Asset
   const today = new Date();
   today.setHours(0, 0, 0, 0);
-  const cutoffDate = new Date(today);
-  cutoffDate.setDate(cutoffDate.getDate() + pullHorizonDays);
+  const in30Days = new Date(today);
+  in30Days.setDate(in30Days.getDate() + 30);
+  const inHorizonDays = new Date(today);
+  inHorizonDays.setDate(inHorizonDays.getDate() + pullHorizonDays);
+
+  let expiring60dUnits = 0;
+  let expiring60dValue = 0;
+  const ghostLots: GhostLotItem[] = [];
+  const huddleExpiring30dPulls: ExpiringPullItem[] = [];
+  const pullItemsAll: ExpiringPullItem[] = [];
+
+  Object.entries(analytics.lotSummaries || {}).forEach(([catKey, lot]) => {
+    const supply = supplyByCat.get(catKey);
+    if (!supply || !matchesGlobal(supply)) return;
+
+    const unitPrice = supply.unitCost ?? lot.unitPrice ?? 0;
+    expiring60dUnits += lot.expiringWithin60DaysQty || 0;
+    expiring60dValue += (lot.expiringWithin60DaysQty || 0) * unitPrice;
+
+    const itemLocs = locsByCat.get(catKey) || [];
+    const primaryLoc = itemLocs[0];
+    const area = primaryLoc?.area || 'Unassigned Zone';
+    const asset = primaryLoc?.asset || 'Unassigned Cart/Cabinet';
+    const fullAddress = primaryLoc
+      ? formatDynamicAddress(primaryLoc)
+      : supply.isTrunkStock
+      ? 'Trunk Stock'
+      : 'Unmapped Location';
+
+    for (let idx = 0; idx < (lot.lots || []).length; idx++) {
+      const l = lot.lots[idx];
+      if (!l.expirationDate || l.qty <= 0) continue;
+      const expDate = new Date(`${l.expirationDate}T00:00:00`);
+      const diffMs = expDate.getTime() - today.getTime();
+      const daysUntilExp = Math.round(diffMs / (1000 * 60 * 60 * 24));
+      const isExpired = expDate < today;
+
+      const pullEntry: ExpiringPullItem = {
+        id: `${catKey}-${l.lotNo}-${l.expirationDate}-${idx}`,
+        catalogNo: supply.catalogNo,
+        description: supply.description,
+        lotNo: l.lotNo,
+        expirationDate: l.expirationDate,
+        daysUntilExp,
+        isExpired,
+        qty: l.qty,
+        unitCost: unitPrice,
+        estValue: Number((l.qty * unitPrice).toFixed(2)),
+        area,
+        asset,
+        fullAddress,
+      };
+
+      if (expDate <= in30Days) {
+        huddleExpiring30dPulls.push(pullEntry);
+      }
+      if (expDate <= inHorizonDays) {
+        pullItemsAll.push(pullEntry);
+      }
+    }
+
+    if (!lot.isVirtualBundleSku) {
+      if (lot.expiredQty > 0 && lot.totalLotQty === lot.expiredQty) {
+        ghostLots.push({
+          supply,
+          kind: 'expired_only',
+          detail: `${lot.expiredQty} unit(s) on file are already expired.`,
+        });
+      } else if (lot.missingLotRows > 0) {
+        ghostLots.push({
+          supply,
+          kind: 'missing_lot_data',
+          detail: `${lot.missingLotRows} row(s) missing lot number or expiration date.`,
+        });
+      } else if (
+        supply.quantityOnHand > 0 &&
+        Math.abs(supply.quantityOnHand - lot.totalLotQty) >= 3
+      ) {
+        ghostLots.push({
+          supply,
+          kind: 'qty_mismatch',
+          detail: `Main On-Hand (${supply.quantityOnHand}) vs Lot total (${lot.totalLotQty}).`,
+        });
+      }
+    }
+  });
+
+  huddleExpiring30dPulls.sort((a, b) => a.daysUntilExp - b.daysUntilExp);
+  pullItemsAll.sort((a, b) => {
+    const areaCmp = a.area.localeCompare(b.area);
+    if (areaCmp !== 0) return areaCmp;
+    const assetCmp = a.asset.localeCompare(b.asset);
+    if (assetCmp !== 0) return assetCmp;
+    return a.daysUntilExp - b.daysUntilExp;
+  });
 
   const pullGroupMap = new Map<string, ExpiringPullGroup>();
   let expiringPullTotalUnits = 0;
   let expiringPullTotalValue = 0;
 
-  for (const s of filteredSupplies) {
-    const catKey = s.catalogNo.trim().toUpperCase();
-    const lotSummary = analytics.lotSummaries[catKey];
-    if (!lotSummary || lotSummary.isVirtualBundleSku || lotSummary.lots.length === 0) continue;
+  for (const item of pullItemsAll) {
+    expiringPullTotalUnits += item.qty;
+    expiringPullTotalValue += item.estValue;
 
-    const locs = activeLocsByCat.get(catKey) || [];
-    const primaryLoc = locs[0];
-    const area = primaryLoc?.area || 'Unmapped';
-    const asset = primaryLoc?.asset || 'No Storage Unit';
-    const fullAddress = primaryLoc ? formatDynamicAddress(primaryLoc) : 'Unassigned';
-    const unitCost = s.unitCost ?? lotSummary.unitPrice ?? 0;
-
-    for (const lotEntry of lotSummary.lots) {
-      if (lotEntry.qty <= 0) continue;
-      const expDate = new Date(`${lotEntry.expirationDate}T00:00:00`);
-      if (Number.isNaN(expDate.getTime()) || expDate > cutoffDate) continue;
-
-      const diffMs = expDate.getTime() - today.getTime();
-      const daysUntilExp = Math.round(diffMs / (1000 * 60 * 60 * 24));
-      const estValue = Number((lotEntry.qty * unitCost).toFixed(2));
-
-      expiringPullTotalUnits += lotEntry.qty;
-      expiringPullTotalValue += estValue;
-
-      const groupKey = `${area}::${asset}`;
-      let group = pullGroupMap.get(groupKey);
-      if (!group) {
-        group = {
-          groupKey,
-          area,
-          asset,
-          items: [],
-          totalUnits: 0,
-          totalValue: 0,
-        };
-        pullGroupMap.set(groupKey, group);
-      }
-
-      group.totalUnits += lotEntry.qty;
-      group.totalValue += estValue;
-      group.items.push({
-        id: `${s.catalogNo}::${lotEntry.lotNo}::${lotEntry.expirationDate}`,
-        catalogNo: s.catalogNo,
-        description: s.description,
-        lotNo: lotEntry.lotNo,
-        expirationDate: lotEntry.expirationDate,
-        daysUntilExp,
-        qty: lotEntry.qty,
-        estValue,
-        area,
-        asset,
-        fullAddress,
-        isExpired: daysUntilExp < 0,
-      });
+    const gKey = `${item.area}||${item.asset}`;
+    let grp = pullGroupMap.get(gKey);
+    if (!grp) {
+      grp = {
+        groupKey: gKey,
+        area: item.area,
+        asset: item.asset,
+        totalUnits: 0,
+        totalValue: 0,
+        items: [],
+      };
+      pullGroupMap.set(gKey, grp);
     }
+    grp.totalUnits += item.qty;
+    grp.totalValue = Number((grp.totalValue + item.estValue).toFixed(2));
+    grp.items.push(item);
   }
 
-  const expiringPullGroups = Array.from(pullGroupMap.values())
-    .map((g) => ({
-      ...g,
-      items: g.items.sort((a, b) => a.expirationDate.localeCompare(b.expirationDate)),
-    }))
-    .sort((a, b) => {
-      if (a.area === 'Unmapped' && b.area !== 'Unmapped') return 1;
-      if (b.area === 'Unmapped' && a.area !== 'Unmapped') return -1;
-      const areaCmp = a.area.localeCompare(b.area);
-      return areaCmp !== 0 ? areaCmp : a.asset.localeCompare(b.asset);
-    });
+  const expiringPullGroups = Array.from(pullGroupMap.values());
 
-  const expiringRunwayItems = filteredSupplies
-    .map((s) => {
-      const lot = analytics.lotSummaries[s.catalogNo.trim().toUpperCase()];
-      if (!lot || (lot.expiringWithin60DaysQty === 0 && lot.expiredQty === 0)) return null;
-      return {
-        supply: s,
-        lot,
-        effectiveOnHand: Math.max(
-          0,
-          s.quantityOnHand - lot.expiringWithin30DaysQty - lot.expiredQty
-        ),
-      };
-    })
-    .filter(
-      (x): x is { supply: Supply; lot: LotSummary; effectiveOnHand: number } => x !== null
-    )
-    .sort((a, b) =>
-      (a.lot.soonestExpiration || '9999').localeCompare(b.lot.soonestExpiration || '9999')
-    );
+  const sortedRollups = [...(analytics.transactionRollups || [])].sort((a, b) =>
+    a.date.localeCompare(b.date)
+  );
+  const heatMapDates = sortedRollups.slice(-5).map((r) => r.date);
+  const activeDaySpan = Math.max(1, sortedRollups.length);
 
-  // Tab 3: Revenue & Waste
-  const stockedInstantAdds: StockedInstantAddEvent[] = [];
-  const wasteEvents: TransactionWasteEvent[] = [];
+  const burnByCat = new Map<string, number>();
+  const dayBurnMap = new Map<string, Map<string, { used: number; isAdj: boolean }>>();
+  const coUsageCounts = new Map<string, Map<string, number>>();
+  const docItemCounts = new Map<string, Map<string, number>>();
+  const docDaySessions = new Map<
+    string,
+    { dayName: string; date: string; catalogCounts: Record<string, number> }[]
+  >();
+  const dayNames = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+
+  const stockedInstantAdds: AnalyticsReportBundle['stockedInstantAdds'] = [];
+  const wasteEvents: EnrichedWasteEvent[] = [];
   const rgBundleMismatches: RgBundleMismatch[] = [];
-  const loanerMap = new Map<string, LoanerBalanceItem>();
+  const loanerNetMap = new Map<string, { description: string; netOut: number; lastDate: string }>();
 
-  for (const r of rollups) {
-    r.stockedInstantAdds.forEach((ev) => {
-      const catKey = ev.catalogNo.trim().toUpperCase();
-      const matchedSup = allSupplyByCat.get(catKey);
-      if (matchedSup?.isTrunkStock) return;
+  let damagedCost = 0;
+  let damagedQty = 0;
+  let attemptedCost = 0;
+  let attemptedQty = 0;
+  let openedNotUsedCost = 0;
+  let openedNotUsedQty = 0;
 
-      if (supplyByCat.has(catKey) || globalFilter === 'all') {
-        stockedInstantAdds.push(ev);
+  for (const day of sortedRollups) {
+    const parsedDay = new Date(`${day.date}T12:00:00`);
+    const dayName = !Number.isNaN(parsedDay.getTime())
+      ? dayNames[parsedDay.getDay()]
+      : 'Unknown';
+
+    Object.entries(day.items || {}).forEach(([catKey, m]) => {
+      const supply = supplyByCat.get(catKey);
+      if (supply && !matchesGlobal(supply)) return;
+
+      const isAdjustmentOnly =
+        m.used === 0 &&
+        (m.added > 0 || m.instantAddStocked > 0 || m.instantAddTrunk > 0 || m.interDeptAdded > 0);
+      const effectiveBurn = m.used + (m.wasteAttempted || 0);
+
+      if (effectiveBurn > 0) {
+        burnByCat.set(catKey, (burnByCat.get(catKey) || 0) + effectiveBurn);
+      }
+
+      if (!dayBurnMap.has(catKey)) dayBurnMap.set(catKey, new Map());
+      dayBurnMap.get(catKey)!.set(day.date, {
+        used: effectiveBurn,
+        isAdj: isAdjustmentOnly,
+      });
+
+      if (m.loanedOut > 0 || m.loanedReturned > 0) {
+        const cur = loanerNetMap.get(catKey) || {
+          description: supply?.description || catKey,
+          netOut: 0,
+          lastDate: day.date,
+        };
+        cur.netOut += (m.loanedOut || 0) - (m.loanedReturned || 0);
+        if (day.date > cur.lastDate) cur.lastDate = day.date;
+        loanerNetMap.set(catKey, cur);
       }
     });
 
-    r.wasteEvents.forEach((ev) => {
-      const catKey = ev.catalogNo.trim().toUpperCase();
-      if (supplyByCat.has(catKey) || globalFilter === 'all') {
-        wasteEvents.push(ev);
-      }
-    });
+    for (const sAdd of day.stockedInstantAdds || []) {
+      const catKey = sAdd.catalogNo.trim().toUpperCase();
+      const sup = supplyByCat.get(catKey);
+      if (sup?.isTrunkStock) continue;
+      if (sup && !matchesGlobal(sup)) continue;
+      stockedInstantAdds.push(sAdd);
+    }
 
-    r.physicianClusters.forEach((cluster) => {
+    for (const ev of day.wasteEvents || []) {
+      const catKey = ev.catalogNo.trim().toUpperCase();
+      const sup = supplyByCat.get(catKey);
+      if (sup && !matchesGlobal(sup)) continue;
+
+      const unitPrice = sup ? getSupplyUnitCost(sup, analytics) : 0;
+      const computedCost =
+        ev.estCost > 0 ? ev.estCost : Number(((ev.qty || 1) * unitPrice).toFixed(2));
+
+      if (ev.bucket === 'discarded_damaged') {
+        damagedCost += computedCost;
+        damagedQty += ev.qty;
+      } else if (ev.bucket === 'opened_attempted') {
+        attemptedCost += computedCost;
+        attemptedQty += ev.qty;
+      } else {
+        openedNotUsedCost += computedCost;
+        openedNotUsedQty += ev.qty;
+      }
+
+      const correlated: EnrichedWasteEvent['correlatedSupplies'] = [];
+      if (ev.leadPhysician) {
+        const matchCluster = (day.physicianClusters || []).find(
+          (c) => c.leadPhysician.toLowerCase() === ev.leadPhysician!.toLowerCase()
+        );
+        if (matchCluster) {
+          Object.entries(matchCluster.catalogCounts).forEach(([cCat, cQty]) => {
+            if (cCat === catKey) return;
+            const cSup = supplyByCat.get(cCat);
+            correlated.push({
+              catalogNo: cCat,
+              description: cSup?.description || cCat,
+              transactionType: 'Used - Patient Procedure',
+              qty: cQty,
+              isWaste: false,
+            });
+          });
+        }
+      }
+
+      wasteEvents.push({
+        ...ev,
+        estCost: computedCost,
+        id: `${day.date}-${catKey}-${ev.bucket}-${wasteEvents.length}`,
+        correlatedSupplies: correlated,
+      });
+    }
+
+    for (const cluster of day.physicianClusters || []) {
+      const doc = cluster.leadPhysician.trim();
+      if (!doc) continue;
+
+      const catsInCase = Object.keys(cluster.catalogCounts).filter((c) => {
+        const sup = supplyByCat.get(c);
+        return !sup || matchesGlobal(sup);
+      });
+
+      if (!docDaySessions.has(doc)) docDaySessions.set(doc, []);
+      const filteredCounts: Record<string, number> = {};
+      for (const c of catsInCase) {
+        filteredCounts[c] = cluster.catalogCounts[c];
+      }
+      docDaySessions.get(doc)!.push({
+        dayName,
+        date: day.date,
+        catalogCounts: filteredCounts,
+      });
+
+      for (const c of catsInCase) {
+        const sup = supplyByCat.get(c);
+        if (sup?.nonBillable) continue;
+
+        const count = cluster.catalogCounts[c] || 1;
+        if (!docItemCounts.has(c)) docItemCounts.set(c, new Map());
+        docItemCounts.get(c)!.set(doc, (docItemCounts.get(c)!.get(doc) || 0) + count);
+
+        if (!coUsageCounts.has(c)) coUsageCounts.set(c, new Map());
+        for (const other of catsInCase) {
+          if (other === c) continue;
+          const otherSup = supplyByCat.get(other);
+          if (otherSup?.nonBillable) continue;
+          coUsageCounts.get(c)!.set(other, (coUsageCounts.get(c)!.get(other) || 0) + 1);
+        }
+      }
+
       let watchmanDevices = 0;
-      let watchmanBundles = 0;
-      Object.entries(cluster.catalogCounts).forEach(([cat, qty]) => {
-        const sup = supplies.find((s) => s.catalogNo.trim().toUpperCase() === cat);
-        const desc = (sup?.description || '').toUpperCase();
-        const isBundle = cat.includes('PERPROC') || cat.includes('PPPR');
-        const isWatchman =
-          cat.includes('WFLX') || cat.includes('WMFLX') || desc.includes('WATCHMAN');
-        if (isWatchman && isBundle) {
-          watchmanBundles += qty;
-        } else if (isWatchman && !isBundle && !desc.includes('ACCESS')) {
-          watchmanDevices += qty;
+      let ppprBundles = 0;
+      Object.entries(cluster.catalogCounts).forEach(([c, qty]) => {
+        const upper = c.toUpperCase();
+        const desc = (supplyByCat.get(upper)?.description || '').toUpperCase();
+        if (upper.includes('WATCHMAN') || desc.includes('WATCHMAN')) {
+          if (upper.includes('PERPROC') || upper.includes('PPPR') || desc.includes('PER PROCEDURE')) {
+            ppprBundles += qty;
+          } else {
+            watchmanDevices += qty;
+          }
         }
       });
 
-      if (watchmanDevices > 0 && watchmanDevices !== watchmanBundles) {
+      if (watchmanDevices > 0 && watchmanDevices !== ppprBundles) {
         rgBundleMismatches.push({
-          date: cluster.date,
-          leadPhysician: cluster.leadPhysician,
+          date: day.date,
+          leadPhysician: doc,
           deviceCount: watchmanDevices,
-          bundleCount: watchmanBundles,
-          note:
-            watchmanBundles < watchmanDevices
-              ? `Missing ${watchmanDevices - watchmanBundles} Watchman PPPR bundle scan(s)`
-              : `Extra Watchman PPPR bundle scan (${watchmanBundles} vs ${watchmanDevices} device)`,
-        });
-      }
-    });
-
-    r.loanerEvents.forEach((ev) => {
-      const key = ev.catalogNo.trim().toUpperCase();
-      const curr = loanerMap.get(key) || {
-        catalogNo: ev.catalogNo,
-        description: ev.description,
-        loanedOut: 0,
-        returned: 0,
-        netOut: 0,
-        lastDate: ev.date,
-      };
-      if (ev.direction === 'out') curr.loanedOut += ev.qty;
-      else curr.returned += ev.qty;
-      curr.netOut = curr.loanedOut - curr.returned;
-      if (ev.date > curr.lastDate) curr.lastDate = ev.date;
-      loanerMap.set(key, curr);
-    });
-  }
-
-  const unreturnedLoaners = Array.from(loanerMap.values()).filter((l) => l.netOut > 0);
-
-  const wasteTotals = wasteEvents.reduce(
-    (acc, ev) => {
-      if (ev.bucket === 'opened_not_used') {
-        acc.openedNotUsedQty += ev.qty;
-        acc.openedNotUsedCost += ev.estCost;
-      } else if (ev.bucket === 'opened_attempted') {
-        acc.attemptedQty += ev.qty;
-        acc.attemptedCost += ev.estCost;
-      } else {
-        acc.damagedQty += ev.qty;
-        acc.damagedCost += ev.estCost;
-      }
-      acc.grandTotalCost += ev.estCost;
-      return acc;
-    },
-    {
-      openedNotUsedQty: 0,
-      openedNotUsedCost: 0,
-      attemptedQty: 0,
-      attemptedCost: 0,
-      damagedQty: 0,
-      damagedCost: 0,
-      grandTotalCost: 0,
-    }
-  );
-
-  const ghostLots: GhostLotItem[] = [];
-  const hasLotData = Object.keys(analytics.lotSummaries).length > 0;
-  if (hasLotData) {
-    for (const s of filteredSupplies) {
-      if (s.quantityOnHand <= 0) continue;
-      const catKey = s.catalogNo.trim().toUpperCase();
-      const lot = analytics.lotSummaries[catKey];
-      if (lot?.isVirtualBundleSku) continue;
-
-      if (!lot) {
-        ghostLots.push({
-          supply: s,
-          issue: 'no_lot_record',
-          detail: `${s.quantityOnHand} on hand in inventory, but 0 lots in Lot/Exp export`,
-        });
-      } else if (lot.missingLotRows > 0) {
-        ghostLots.push({
-          supply: s,
-          issue: 'missing_lot',
-          detail: `${lot.missingLotRows} row(s) missing Lot # or Expiration Date`,
-        });
-      } else if (lot.activeLotCount > 0 && lot.expiredQty >= lot.totalLotQty) {
-        ghostLots.push({
-          supply: s,
-          issue: 'expired_only',
-          detail: `All ${lot.totalLotQty} units in QSight lots are expired`,
+          bundleCount: ppprBundles,
+          note: `${watchmanDevices} Watchman device(s) scanned vs ${ppprBundles} PPPR bundle charge(s).`,
         });
       }
     }
   }
 
-  let totalInventoryValue = 0;
-  const areaValMap = new Map<string, ValuationGroup>();
-  const mfgValMap = new Map<string, ValuationGroup>();
-  const dormantStock: { supply: Supply; value: number }[] = [];
-  const hygieneQueue: HygieneItem[] = [];
+  Object.entries(analytics.usagePacing || {}).forEach(([catKey, rec]) => {
+    const upper = catKey.trim().toUpperCase();
+    const sup = supplyByCat.get(upper);
+    if (!sup || !matchesGlobal(sup)) return;
+    if (!burnByCat.has(upper) && rec.totalUsage > 0) {
+      burnByCat.set(upper, rec.totalUsage);
+    }
+  });
+
+  const horizonMultiplier =
+    burnHorizon === '30d' ? 30 : burnHorizon === '60d' ? 60 : burnHorizon === '90d' ? 90 : 5;
+
+  const heatMapRows: HeatMapItemRow[] = [];
+  burnByCat.forEach((totalBurn, catKey) => {
+    const supply = supplyByCat.get(catKey);
+    if (!supply) return;
+
+    const par = supply.parLevel || 0;
+    const pacingRec = analytics.usagePacing?.[catKey];
+    const hasDailyTx = dayBurnMap.has(catKey);
+    const avgDailyBurn = hasDailyTx
+      ? Number((totalBurn / activeDaySpan).toFixed(2))
+      : pacingRec && pacingRec.totalUsage > 0
+      ? Number((pacingRec.totalUsage / 90).toFixed(2))
+      : 0;
+
+    const periodBurnEst =
+      burnHorizon === '5d'
+        ? totalBurn
+        : Math.max(totalBurn, Math.round(avgDailyBurn * horizonMultiplier));
+
+    const recentSlice = sortedRollups.slice(-3);
+    const priorSlice = sortedRollups.slice(-6, -3);
+    const recentSum = recentSlice.reduce(
+      (acc, d) => acc + (d.items[catKey]?.used || 0) + (d.items[catKey]?.wasteAttempted || 0),
+      0
+    );
+    const priorSum = priorSlice.reduce(
+      (acc, d) => acc + (d.items[catKey]?.used || 0) + (d.items[catKey]?.wasteAttempted || 0),
+      0
+    );
+    const trendDirection: 'up' | 'down' | 'flat' =
+      recentSum > priorSum * 1.25 && recentSum > 0
+        ? 'up'
+        : priorSum > recentSum * 1.25 && priorSum > 0
+        ? 'down'
+        : 'flat';
+
+    const perDay = dayBurnMap.get(catKey);
+    const days: HeatMapDayCell[] = heatMapDates.map((d) => {
+      const entry = perDay?.get(d);
+      const used = entry?.used || 0;
+      const isAdjustment = Boolean(entry?.isAdj);
+      const pctOfPar = par > 0 ? Math.round((used / par) * 100) : used > 0 ? 100 : 0;
+      return { date: d, used, pctOfPar, isAdjustment };
+    });
+
+    heatMapRows.push({
+      catalogNo: supply.catalogNo,
+      description: supply.description,
+      department: supply.department,
+      onHand: supply.quantityOnHand,
+      parLevel: par,
+      avgDailyBurn,
+      totalBurn,
+      periodBurnEst,
+      trendDirection,
+      days,
+    });
+  });
+
+  heatMapRows.sort((a, b) => b.periodBurnEst - a.periodBurnEst || b.totalBurn - a.totalBurn);
+
+  const highUsageWatch: WatchlistItem[] = [];
+  const lowUsageWatch: WatchlistItem[] = [];
+
+  for (const s of filteredSupplies) {
+    const key = s.catalogNo.trim().toUpperCase();
+    const totalUsage = burnByCat.get(key) || 0;
+    if (totalUsage <= 0) continue;
+
+    const avgDailyBurn = Number((totalUsage / activeDaySpan).toFixed(2));
+    const isUnprotected =
+      (s.quantityOnOrder || 0) === 0 &&
+      (s.quantityOnHand <= (s.parLevel || 2) || avgDailyBurn >= 0.4);
+
+    const entry: WatchlistItem = {
+      supply: s,
+      totalUsage,
+      avgDailyBurn,
+      isUnprotected,
+      reason: isUnprotected
+        ? `High burn (${avgDailyBurn}/d) with 0 on order`
+        : `${totalUsage} total usage (${avgDailyBurn}/d)`,
+    };
+
+    if (totalUsage >= 5 || avgDailyBurn >= 0.35) {
+      highUsageWatch.push(entry);
+    } else {
+      lowUsageWatch.push(entry);
+    }
+  }
+
+  highUsageWatch.sort((a, b) => b.totalUsage - a.totalUsage);
+  lowUsageWatch.sort((a, b) => a.totalUsage - b.totalUsage);
+  const highLowWatchlist = [...highUsageWatch.slice(0, 12), ...lowUsageWatch.slice(0, 12)];
+
+  // Huddle Critical:
+  // - Exclude non-billable items (no pars or reliable on-hand counts)
+  // - For >= $100 items: prioritize high-use + paired + physician-linked
+  // - For < $100 items: only include if >= 50% below par (onHand <= parLevel * 0.5)
+  const morningHuddleCritical: HuddleCriticalItem[] = [];
+  for (const s of filteredSupplies) {
+    if (s.nonBillable) continue;
+
+    const key = s.catalogNo.trim().toUpperCase();
+    const unitCost = getSupplyUnitCost(s, analytics);
+    const totalUsage = burnByCat.get(key) || 0;
+    const avgDailyBurn = Number((totalUsage / activeDaySpan).toFixed(2));
+
+    const coMap = coUsageCounts.get(key);
+    const coUsedWith = coMap
+      ? Array.from(coMap.entries())
+          .sort((a, b) => b[1] - a[1])
+          .slice(0, 3)
+          .map(([c]) => c)
+      : [];
+
+    const docMap = docItemCounts.get(key);
+    const linkedPhysicians = docMap
+      ? Array.from(docMap.entries())
+          .sort((a, b) => b[1] - a[1])
+          .slice(0, 2)
+          .map(([d]) => d)
+      : [];
+
+    const isHighCost = unitCost >= 100;
+    const isHighUse = totalUsage >= 5 || avgDailyBurn >= 0.35;
+    const under50Par = isUnder50PctPar(s);
+
+    if (isHighCost) {
+      if (isHighUse && coUsedWith.length > 0 && linkedPhysicians.length > 0) {
+        const par = s.parLevel || 0;
+        morningHuddleCritical.push({
+          supply: s,
+          unitCost,
+          totalUsage,
+          avgDailyBurn,
+          coUsedWith,
+          linkedPhysicians,
+          belowParRatio: par > 0 ? Number((s.quantityOnHand / par).toFixed(2)) : undefined,
+        });
+      }
+    } else if (under50Par) {
+      const par = s.parLevel || 1;
+      morningHuddleCritical.push({
+        supply: s,
+        unitCost,
+        totalUsage,
+        avgDailyBurn,
+        coUsedWith,
+        linkedPhysicians,
+        belowParRatio: Number((s.quantityOnHand / par).toFixed(2)),
+      });
+    }
+  }
+
+  morningHuddleCritical.sort((a, b) => {
+    if (a.unitCost >= 100 && b.unitCost < 100) return -1;
+    if (a.unitCost < 100 && b.unitCost >= 100) return 1;
+    return b.totalUsage - a.totalUsage;
+  });
+
+  // Physician Lab Day Huddle & Weekly Forecast:
+  // Exclude non-billable items; only flag < $100 items when >= 50% below par
+  const buildForecastForDay = (targetDayName: string): DayPhysicianForecast | null => {
+    const entries: PhysicianForecastEntry[] = [];
+
+    docDaySessions.forEach((sessions, docName) => {
+      const matchingSessions = sessions.filter((sess) => sess.dayName === targetDayName);
+      if (matchingSessions.length === 0) return;
+
+      const itemTotals = new Map<string, number>();
+      for (const sess of matchingSessions) {
+        Object.entries(sess.catalogCounts).forEach(([c, qty]) => {
+          const sup = supplyByCat.get(c);
+          if (!sup || sup.nonBillable) return;
+          itemTotals.set(c, (itemTotals.get(c) || 0) + qty);
+        });
+      }
+
+      const topSupplies: PhysicianForecastSupply[] = Array.from(itemTotals.entries())
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 6)
+        .map(([cat, sumQty]) => {
+          const sup = supplyByCat.get(cat)!;
+          const unitCost = getSupplyUnitCost(sup, analytics);
+          const par = sup.parLevel || 0;
+          const isLow =
+            unitCost >= 100
+              ? getStockStatus(sup.quantityOnHand, sup.parLevel).status !== 'ok'
+              : isUnder50PctPar(sup);
+          return {
+            catalogNo: sup.catalogNo,
+            description: sup.description,
+            onHand: sup.quantityOnHand,
+            parLevel: par,
+            unitCost,
+            avgQtyPerSession: Number((sumQty / matchingSessions.length).toFixed(1)),
+            isLow,
+          };
+        });
+
+      if (topSupplies.length > 0) {
+        entries.push({
+          name: docName,
+          historicalDaysCount: matchingSessions.length,
+          topSupplies,
+        });
+      }
+    });
+
+    entries.sort((a, b) => b.historicalDaysCount - a.historicalDaysCount);
+    if (entries.length === 0) return null;
+    return { dayName: targetDayName, physicians: entries };
+  };
+
+  const todayIdx = today.getDay();
+  const todayDayName = dayNames[todayIdx];
+  const todayPhysicianForecast = buildForecastForDay(todayDayName);
+
+  const upcomingPhysicianForecasts: DayPhysicianForecast[] = [];
+  for (let offset = 1; offset <= 4; offset++) {
+    const dName = dayNames[(todayIdx + offset) % 7];
+    const fc = buildForecastForDay(dName);
+    if (fc) upcomingPhysicianForecasts.push(fc);
+  }
+
+  const parDriftItems: ParDriftItem[] = [];
+  const staleBackorders: StaleBackorderItem[] = [];
+  const latestSnapDate =
+    analytics.snapshots.length > 0
+      ? analytics.snapshots[analytics.snapshots.length - 1].date
+      : '';
+
+  for (const s of filteredSupplies) {
+    if (s.nonBillable) continue;
+    const key = s.catalogNo.trim().toUpperCase();
+    const pacingRec = analytics.usagePacing?.[key];
+    const currentPar = s.parLevel ?? pacingRec?.parLevel ?? 0;
+    const totalUsage = burnByCat.get(key) || pacingRec?.totalUsage || 0;
+    const avgDailyBurn = totalUsage / activeDaySpan;
+
+    let recPar = pacingRec?.recommendedPar;
+    if (recPar === undefined && totalUsage > 0) {
+      recPar = Math.max(1, Math.round(avgDailyBurn * 14));
+    }
+
+    if (recPar !== undefined && currentPar > 0) {
+      const diff = recPar - currentPar;
+      if (Math.abs(diff) >= 2 && Math.abs(diff) / currentPar >= 0.35) {
+        parDriftItems.push({
+          supply: s,
+          currentPar,
+          recommendedPar: recPar,
+          delta: diff,
+          status: diff > 0 ? 'under_par' : 'over_par',
+          reason:
+            diff > 0
+              ? `Burn (${avgDailyBurn.toFixed(1)}/d) outpaces current Par ${currentPar}`
+              : `Low burn (${avgDailyBurn.toFixed(1)}/d) vs Par ${currentPar}`,
+        });
+      }
+    }
+
+    if ((s.quantityOnOrder || 0) > 0 && analytics.snapshots.length >= 3) {
+      const lastThree = analytics.snapshots.slice(-3);
+      const stalledAllThree = lastThree.every(
+        (snap) => (snap.items[key]?.qtyOnOrder || 0) > 0
+      );
+      if (stalledAllThree) {
+        staleBackorders.push({
+          supply: s,
+          staleOrderDays: Math.max(3, lastThree.length * 2),
+          lastSnapshotDate: latestSnapDate,
+        });
+      }
+    }
+  }
+
+  parDriftItems.sort((a, b) => Math.abs(b.delta) - Math.abs(a.delta));
+
+  const unreturnedLoaners: LoanerSummaryItem[] = [];
+  loanerNetMap.forEach((val, catKey) => {
+    if (val.netOut > 0) {
+      unreturnedLoaners.push({
+        catalogNo: catKey,
+        description: val.description,
+        netOut: val.netOut,
+        lastDate: val.lastDate,
+      });
+    }
+  });
+
+  const hygieneQueue: HygieneQueueItem[] = [];
   const barcodeReadinessGaps: Supply[] = [];
 
   for (const s of filteredSupplies) {
-    const catKey = s.catalogNo.trim().toUpperCase();
-    const unitCost = s.unitCost ?? analytics.lotSummaries[catKey]?.unitPrice ?? 0;
-    const val = (s.quantityOnHand || 0) * unitCost;
-    totalInventoryValue += val;
-
-    const locs = activeLocsByCat.get(catKey) || [];
-    const primaryArea = locs[0]?.area || 'Unmapped';
-    const areaGrp = areaValMap.get(primaryArea) || {
-      name: primaryArea,
-      skuCount: 0,
-      totalUnits: 0,
-      totalValue: 0,
-    };
-    areaGrp.skuCount++;
-    areaGrp.totalUnits += s.quantityOnHand || 0;
-    areaGrp.totalValue += val;
-    areaValMap.set(primaryArea, areaGrp);
-
-    const mfgName = s.manufacturer || 'Unspecified';
-    const mfgGrp = mfgValMap.get(mfgName) || {
-      name: mfgName,
-      skuCount: 0,
-      totalUnits: 0,
-      totalValue: 0,
-    };
-    mfgGrp.skuCount++;
-    mfgGrp.totalUnits += s.quantityOnHand || 0;
-    mfgGrp.totalValue += val;
-    mfgValMap.set(mfgName, mfgGrp);
-
-    const burn = burnStatsByCat.get(catKey);
-    if (!s.isTrunkStock && val >= 1000 && (!burn || burn.total5DayBurn === 0)) {
-      dormantStock.push({ supply: s, value: val });
-    }
-
-    const missingLocation = locs.length === 0;
+    const key = s.catalogNo.trim().toUpperCase();
+    const itemLocs = locsByCat.get(key) || [];
+    const missingLocation = itemLocs.length === 0 && !s.isTrunkStock && !s.hasNoLocation;
     const missingGtin = !s.productId || !s.productId.trim();
-    const missingCdm = !s.epicCdm || !s.epicCdm.trim();
-
-    let overcrowdedSpot: string | undefined;
-    for (const loc of locs) {
-      const addr = formatDynamicAddress(loc);
-      if ((addressCounts.get(addr) || 0) >= 4) {
-        overcrowdedSpot = `${addr} (${addressCounts.get(addr)} SKUs)`;
-        break;
-      }
-    }
+    const overcrowdedSpot = itemLocs.some((loc) => {
+      const spotKey = `${loc.area.toLowerCase()}|${loc.asset.toLowerCase()}|${(
+        loc.section || ''
+      ).toLowerCase()}|${(loc.storageType || '').toLowerCase()}|${(
+        loc.storageNumber || ''
+      ).toLowerCase()}|${(loc.position || '').toLowerCase()}`;
+      return (spotCounts.get(spotKey) || 0) >= 4;
+    });
 
     if (missingLocation || missingGtin || overcrowdedSpot) {
       hygieneQueue.push({
         supply: s,
         missingLocation,
         missingGtin,
-        missingCdm,
         overcrowdedSpot,
       });
     }
 
-    if ((s.rgCritical || s.criticalityTier === 'vital') && (missingGtin || missingCdm)) {
+    if ((s.criticalityTier === 'vital' || s.rgCritical) && (missingGtin || !s.epicCdm)) {
       barcodeReadinessGaps.push(s);
     }
   }
 
-  dormantStock.sort((a, b) => b.value - a.value);
+  const areaMap = new Map<string, ValuationGroup>();
+  const deptMap = new Map<string, ValuationGroup>();
 
-  const dayOfWeek = new Date().getDay();
-  const isLateWeek = dayOfWeek === 4 || dayOfWeek === 5;
+  for (const s of filteredSupplies) {
+    const unitPrice = getSupplyUnitCost(s, analytics);
+    const val = (s.quantityOnHand || 0) * unitPrice;
+    const primaryLoc = (locsByCat.get(s.catalogNo.trim().toUpperCase()) || [])[0];
+    const areaName = primaryLoc?.area || (s.isTrunkStock ? 'Trunk Stock' : 'Unassigned Zone');
+    const deptName = s.department || 'General';
 
-  const epHubKeys = new Set(
-    Object.keys(analytics.epHubMetadata || {}).map((k) => k.toUpperCase())
+    const aGrp = areaMap.get(areaName) || {
+      name: areaName,
+      skuCount: 0,
+      totalUnits: 0,
+      totalValue: 0,
+    };
+    aGrp.skuCount++;
+    aGrp.totalUnits += s.quantityOnHand || 0;
+    aGrp.totalValue += val;
+    areaMap.set(areaName, aGrp);
+
+    const dGrp = deptMap.get(deptName) || {
+      name: deptName,
+      skuCount: 0,
+      totalUnits: 0,
+      totalValue: 0,
+    };
+    dGrp.skuCount++;
+    dGrp.totalUnits += s.quantityOnHand || 0;
+    dGrp.totalValue += val;
+    deptMap.set(deptName, dGrp);
+  }
+
+  const valuationByArea = Array.from(areaMap.values()).sort(
+    (a, b) => b.totalValue - a.totalValue
   );
-  const epHubConnected = epHubKeys.size > 0;
+  const valuationByDept = Array.from(deptMap.values()).sort(
+    (a, b) => b.totalValue - a.totalValue
+  );
+
+  const epHubKeys = Object.keys(analytics.epHubMetadata || {});
+  const epHubConnected = epHubKeys.length > 0;
+  const referencedSet = new Set<string>();
+  if (epHubConnected) {
+    epHubKeys.forEach((k) => {
+      referencedSet.add(k.toUpperCase());
+      (analytics.epHubMetadata[k]?.approvedSubstitutes || []).forEach((sub) =>
+        referencedSet.add(sub.toUpperCase())
+      );
+    });
+  }
   const orphanedSupplies = epHubConnected
-    ? filteredSupplies.filter((s) => !epHubKeys.has(s.catalogNo.trim().toUpperCase()))
+    ? filteredSupplies.filter(
+        (s) => (s.quantityOnHand || 0) > 0 && !referencedSet.has(s.catalogNo.trim().toUpperCase())
+      )
     : [];
 
   return {
-    morningHuddleCritical,
-    dosDangerZone,
-    velocitySpikes: velocitySpikes.sort((a, b) => b.spikeRatio - a.spikeRatio),
-    fridayCliffItems,
-    isLateWeek,
+    totalInventoryValue,
+    lowStockCount,
+    caseStopperLowCount,
+    rgCriticalLowCount,
+    unlocatedActiveCount,
+    expiring60dUnits,
+    expiring60dValue,
+    wasteTotals: {
+      damagedCost,
+      damagedQty,
+      attemptedCost,
+      attemptedQty,
+      openedNotUsedCost,
+      openedNotUsedQty,
+      grandTotalCost: damagedCost + attemptedCost + openedNotUsedCost,
+    },
     heatMapDates,
     heatMapRows,
-    staleBackorders,
-    parDriftItems,
-    expiringRunwayItems,
+    highUsageWatch,
+    lowUsageWatch,
+    highLowWatchlist,
+    morningHuddleCritical,
+    huddleExpiring30dPulls,
+    todayPhysicianForecast,
+    upcomingPhysicianForecasts,
     expiringPullGroups,
     expiringPullTotalUnits,
     expiringPullTotalValue,
-    stockedInstantAdds: stockedInstantAdds.sort((a, b) => b.date.localeCompare(a.date)),
+    parDriftItems,
+    staleBackorders,
+    wasteEvents,
     rgBundleMismatches,
+    stockedInstantAdds,
     ghostLots,
-    wasteEvents: wasteEvents.sort((a, b) => b.estCost - a.estCost),
-    wasteTotals,
     unreturnedLoaners,
-    totalInventoryValue,
-    valuationByArea: Array.from(areaValMap.values()).sort((a, b) => b.totalValue - a.totalValue),
-    valuationByManufacturer: Array.from(mfgValMap.values()).sort(
-      (a, b) => b.totalValue - a.totalValue
-    ),
-    dormantStock: dormantStock.slice(0, 25),
     hygieneQueue,
     barcodeReadinessGaps,
-    failedScanCount: analytics.failedScans.length,
+    failedScanCount: (analytics.failedScans || []).length,
+    valuationByArea,
+    valuationByDept,
     epHubConnected,
     orphanedSupplies,
   };

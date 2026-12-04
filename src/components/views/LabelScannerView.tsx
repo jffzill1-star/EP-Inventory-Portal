@@ -5,7 +5,6 @@ import {
   Upload,
   ArrowRight,
   CheckCircle2,
-  Sparkles,
   Loader2,
   AlertCircle,
   Pause,
@@ -395,24 +394,6 @@ export const LabelScannerView: React.FC<LabelScannerViewProps> = ({
     }
   };
 
-  const sampleLabels = [
-    {
-      title: 'Affera Sphere-9 Catheter Label',
-      mfg: 'Medtronic Affera',
-      rawText: `MEDTRONIC AFFERA\nSPHERE-9 MAPPING AND ABLATION CATHETER\nREF: AFR-00001\nLOT: 4410982-B`,
-    },
-    {
-      title: 'Farawave PFA Catheter Box Label',
-      mfg: 'Boston Scientific',
-      rawText: `BOSTON SCIENTIFIC CORP\nFARAWAVE PULSED FIELD ABLATION CATHETER 31MM\nREF: M004FARAWAVE31\nLOT: 4410982-B`,
-    },
-    {
-      title: 'Advisor HD Grid Sensor Enabled',
-      mfg: 'Abbott',
-      rawText: `ABBOTT MEDICAL\nADVISOR HD GRID MAPPING CATHETER SENSOR ENABLED\nREF D133602\nLOT 99210-A`,
-    },
-  ];
-
   const handleLookup = () => {
     const target = (matchedCatalogNo || extractedRef).trim();
     if (!target) return;
@@ -671,42 +652,6 @@ export const LabelScannerView: React.FC<LabelScannerViewProps> = ({
             <span>Lookup Storage Location</span>
             <ArrowRight className="w-4 h-4" />
           </button>
-        </div>
-      </div>
-
-      {/* Simulated Sample Box Labels (1-Tap Test) */}
-      <div className="bg-white rounded-2xl p-4 border border-gray-200/80 shadow-xs space-y-3">
-        <div className="flex items-center justify-between">
-          <h2 className="text-xs font-bold uppercase text-gray-500 tracking-wider flex items-center gap-1.5">
-            <Sparkles className="w-3.5 h-3.5 text-indigo-500" />
-            Test Parser With Sample Label Text
-          </h2>
-        </div>
-
-        <div className="space-y-2">
-          {sampleLabels.map((sample, idx) => (
-            <button
-              key={idx}
-              type="button"
-              onClick={() => applyOcrTextResult(sample.rawText)}
-              className="w-full text-left p-3 rounded-xl bg-gray-50 hover:bg-indigo-50/70 border border-gray-200/70 hover:border-indigo-200 transition group flex items-center justify-between gap-3"
-            >
-              <div className="min-w-0">
-                <div className="flex items-center gap-2">
-                  <span className="text-xs font-bold text-gray-800 group-hover:text-indigo-600">
-                    {sample.title}
-                  </span>
-                  <span className="text-[10px] px-1.5 py-0.5 rounded bg-gray-200/70 text-gray-600 font-medium">
-                    {sample.mfg}
-                  </span>
-                </div>
-                <p className="text-[11px] font-mono text-gray-500 truncate mt-1">
-                  {sample.rawText.replace(/\n/g, ' • ')}
-                </p>
-              </div>
-              <ArrowRight className="w-4 h-4 text-gray-300 group-hover:text-indigo-600 group-hover:translate-x-0.5 transition shrink-0" />
-            </button>
-          ))}
         </div>
       </div>
     </div>

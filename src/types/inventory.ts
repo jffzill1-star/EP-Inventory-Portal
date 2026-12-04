@@ -63,10 +63,17 @@ export interface Supply {
   criticalityTier?: CriticalityTier;
   rgCritical?: boolean;
   isTrunkStock?: boolean;
+  isResearch?: boolean;
   hasNoLocation?: boolean;
   nonBillable?: boolean;
   ifuUrl?: string;
   lastUsedDate?: string;
+  lastOrderDate?: string;
+  lastReceiptDate?: string;
+  dateFirstAdded?: string;
+  isArchived?: boolean;
+  archivedReason?: 'auto_365d_inactive' | 'manual_batch' | 'manual_item';
+  archivedAt?: string;
   lifecycleStatus?: LifecycleStatus;
   backorderEta?: string;
   backorderNote?: string;
@@ -105,6 +112,7 @@ export interface FlagReviewItem {
   flagType:
     | 'wrong_location'
     | 'stock_discrepancy'
+    | 'barcode_scan_error'
     | 'missing_label'
     | 'damaged'
     | 'substitute_needed'
@@ -118,6 +126,29 @@ export interface FlagReviewItem {
   resolvedAt?: string;
 }
 
+export interface AuditItemDiff {
+  catalogNo: string;
+  description: string;
+  changeType: 'added' | 'updated' | 'archived' | 'unarchived' | 'flagged';
+  summary: string;
+  category?: string;
+  manufacturer?: string;
+}
+
+export interface AuditLogMeta {
+  fileNames?: string[];
+  uploadKinds?: string[];
+  dateSpanMin?: string;
+  dateSpanMax?: string;
+  addedCount?: number;
+  updatedCount?: number;
+  unchangedCount?: number;
+  autoArchivedCount?: number;
+  totalRows?: number;
+  categoryBreakdown?: Record<string, number>;
+  itemDiffs?: AuditItemDiff[];
+}
+
 export interface AuditLogEntry {
   id: string;
   timestamp: string;
@@ -125,6 +156,7 @@ export interface AuditLogEntry {
   userRole: UserRole;
   details: string;
   catalogNo?: string;
+  meta?: AuditLogMeta;
 }
 
 export interface HierarchyDefinition {
@@ -249,6 +281,17 @@ export interface DailyTransactionRollup {
   loanerEvents: LoanerActivityEvent[];
 }
 
+export interface MonthlyUsageMetrics {
+  used: number;
+  attempted: number;
+}
+
+export interface MonthlyUsageRollup {
+  month: string; // YYYY-MM
+  items: Record<string, MonthlyUsageMetrics>;
+  physicians: Record<string, Record<string, MonthlyUsageMetrics>>;
+}
+
 export interface FailedScanLogEntry {
   id: string;
   timestamp: string;
@@ -274,6 +317,7 @@ export interface AnalyticsState {
   lotSummaries: Record<string, LotSummary>;
   lotLastSyncedAt?: string;
   transactionRollups: DailyTransactionRollup[];
+  monthlyUsageRollups?: Record<string, MonthlyUsageRollup>;
   seenTxFingerprints: string[];
   txLastSyncedAt?: string;
   usagePacing?: Record<string, UsagePacingRecord>;

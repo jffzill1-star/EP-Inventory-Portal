@@ -13,7 +13,6 @@ import {
   db,
   isFirebaseConfigured,
   signInWithGoogle,
-  signInWithGoogleRedirect,
   completeRedirectSignIn,
   signInWithEmail,
   registerWithEmail,
@@ -28,7 +27,6 @@ interface AuthContextType {
   loading: boolean;
   signingIn: boolean;
   loginWithGoogle: () => Promise<void>;
-  loginWithGoogleRedirect: () => Promise<void>;
   loginWithEmail: (email: string, password: string) => Promise<void>;
   registerAccount: (displayName: string, email: string, password: string) => Promise<void>;
   sendPasswordReset: (email: string) => Promise<boolean>;
@@ -62,7 +60,7 @@ function formatAuthError(err: any): string {
     case 'auth/too-many-requests':
       return 'Too many failed attempts. Wait a moment or reset your password.';
     case 'auth/popup-closed-by-user':
-      return 'Google sign-in popup was closed before completing. Try again or use the mobile redirect link below.';
+      return 'Google sign-in popup was closed before completing. Please try again.';
     case 'auth/operation-not-allowed':
       return 'Email/Password sign-in is not enabled yet in Firebase Console → Authentication → Sign-in method.';
     default:
@@ -171,19 +169,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   };
 
-  const loginWithGoogleRedirect = async () => {
-    if (signingIn) return;
-    setError(null);
-    setSigningIn(true);
-    try {
-      await signInWithGoogleRedirect();
-    } catch (err: any) {
-      console.error('Google Redirect Sign-In Error:', err);
-      setError(formatAuthError(err));
-      setSigningIn(false);
-    }
-  };
-
   const loginWithEmail = async (email: string, password: string) => {
     if (signingIn) return;
     setError(null);
@@ -265,7 +250,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         loading,
         signingIn,
         loginWithGoogle,
-        loginWithGoogleRedirect,
         loginWithEmail,
         registerAccount,
         sendPasswordReset,
