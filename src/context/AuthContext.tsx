@@ -2,7 +2,6 @@ import React, { createContext, useContext, useEffect, useState } from 'react';
 import { User, onAuthStateChanged } from 'firebase/auth';
 import {
   doc,
-  getDoc,
   setDoc,
   updateDoc,
   onSnapshot,
@@ -89,8 +88,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     });
 
     let unsubscribeProfile: (() => void) | null = null;
+    const LOGIN_STAMP_INTERVAL_MS = 24 * 60 * 60 * 1000;
 
-    const unsubscribeAuth = onAuthStateChanged(auth, async (currentUser) => {
+    const unsubscribeAuth = onAuthStateChanged(auth, (currentUser) => {
       setUser(currentUser);
 
       if (unsubscribeProfile) {
@@ -105,41 +105,74 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
 
       const userRef = doc(db, 'users', currentUser.uid);
-
-      try {
-        const existingSnap = await getDoc(userRef);
-
-        if (!existingSnap.exists()) {
-          await setDoc(userRef, {
-            uid: currentUser.uid,
-            email: currentUser.email || '',
-            displayName: currentUser.displayName || currentUser.email || 'Staff Member',
-            role: 'Pending',
-            createdAt: serverTimestamp(),
-            lastLoginAt: serverTimestamp(),
-          });
-        } else {
-          await updateDoc(userRef, {
-            email: currentUser.email || existingSnap.data().email || '',
-            displayName:
-              currentUser.displayName || existingSnap.data().displayName || 'Staff Member',
-            lastLoginAt: serverTimestamp(),
-          });
-        }
-      } catch (err) {
-        console.error('Error syncing user profile:', err);
-      }
+      let profileChecked = false;
 
       unsubscribeProfile = onSnapshot(
         userRef,
         (snapshot) => {
           if (snapshot.exists()) {
-            const dbRole = snapshot.data().role as UserRole;
+            const data = snapshot.data();
+            const dbRole = data.role as UserRole;
             setRole(VALID_ROLES.includes(dbRole) ? dbRole : 'Pending');
+            setLoading(false);
+
+            if (!profileChecked) {
+              profileChecked = true;
+              const nextEmail = currentUser.email || data.email || '';
+              const nextDisplayName =
+                currentUser.displayName || data.displayName || 'Staff Member';
+              const profileChanged =
+                nextEmail !== (data.email || '') ||
+                nextDisplayName !== (data.displayName || '');
+
+              const stampKey = `ep_last_login_stamp_${currentUser.uid}`;
+              let needsLoginStamp = false;
+              try {
+                const prevTs = Number(localStorage.getItem(stampKey) || '0');
+                needsLoginStamp = !prevTs || Date.now() - prevTs >= LOGIN_STAMP_INTERVAL_MS;
+              } catch {
+                needsLoginStamp = false;
+              }
+
+              if (profileChanged || needsLoginStamp) {
+                try {
+                  localStorage.setItem(stampKey, String(Date.now()));
+                } catch {
+                  // ignore
+                }
+                void updateDoc(userRef, {
+                  email: nextEmail,
+                  displayName: nextDisplayName,
+                  lastLoginAt: serverTimestamp(),
+                }).catch((err) => {
+                  console.error('Error updating user profile:', err);
+                });
+              }
+            }
           } else {
             setRole('Pending');
+            setLoading(false);
+
+            if (!profileChecked) {
+              profileChecked = true;
+              const stampKey = `ep_last_login_stamp_${currentUser.uid}`;
+              try {
+                localStorage.setItem(stampKey, String(Date.now()));
+              } catch {
+                // ignore
+              }
+              void setDoc(userRef, {
+                uid: currentUser.uid,
+                email: currentUser.email || '',
+                displayName: currentUser.displayName || currentUser.email || 'Staff Member',
+                role: 'Pending',
+                createdAt: serverTimestamp(),
+                lastLoginAt: serverTimestamp(),
+              }).catch((err) => {
+                console.error('Error creating user profile:', err);
+              });
+            }
           }
-          setLoading(false);
         },
         (err) => {
           console.error('Error listening to user role:', err);

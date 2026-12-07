@@ -6,6 +6,8 @@ import {
   Activity,
   CheckCircle2,
   AlertTriangle,
+  AlertCircle,
+  Boxes,
   Clock,
   TrendingUp,
   DollarSign,
@@ -91,6 +93,31 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
   const canManage =
     activeRole === 'Inventory Coordinator' || activeRole === 'Administrator';
   const isAdmin = activeRole === 'Administrator';
+
+  const kpiMetrics = useMemo(() => {
+    const activeSupplies = supplies.filter((s) => !s.isArchived);
+    const totalSupplies = activeSupplies.length;
+    const locatedCatalogSet = new Set(
+      locations.filter((l) => l.active).map((l) => l.catalogNo.toLowerCase())
+    );
+    const locatedCount = activeSupplies.filter((s) =>
+      locatedCatalogSet.has(s.catalogNo.toLowerCase())
+    ).length;
+    const unlocatedCount = activeSupplies.filter(
+      (s) =>
+        !s.isTrunkStock &&
+        !s.hasNoLocation &&
+        !locatedCatalogSet.has(s.catalogNo.toLowerCase())
+    ).length;
+    const locationPercentage =
+      totalSupplies > 0 ? Math.round((locatedCount / totalSupplies) * 100) : 0;
+
+    return {
+      totalSupplies,
+      locationPercentage,
+      unlocatedCount,
+    };
+  }, [supplies, locations]);
 
   const report = useMemo(
     () =>
@@ -194,7 +221,58 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
 
   return (
     <div className="max-w-4xl mx-auto px-4 py-5 space-y-5">
-      {/* Header + Global Quick Filter */}
+      <div className="grid grid-cols-3 gap-3">
+        <div className="bg-white rounded-2xl p-3.5 border border-gray-200/80 shadow-xs flex items-center gap-3">
+          <div className="w-10 h-10 rounded-xl bg-blue-50 text-[#0078D4] flex items-center justify-center shrink-0">
+            <Boxes className="w-5 h-5" />
+          </div>
+          <div className="min-w-0">
+            <div className="text-lg font-bold text-gray-900 leading-none">
+              {kpiMetrics.totalSupplies}
+            </div>
+            <div className="text-[11px] font-medium text-gray-500 mt-0.5 truncate">
+              Total SKUs
+            </div>
+          </div>
+        </div>
+
+        <div className="bg-white rounded-2xl p-3.5 border border-gray-200/80 shadow-xs flex items-center gap-3">
+          <div className="w-10 h-10 rounded-xl bg-emerald-50 text-emerald-600 flex items-center justify-center shrink-0">
+            <CheckCircle2 className="w-5 h-5" />
+          </div>
+          <div className="min-w-0">
+            <div className="text-lg font-bold text-gray-900 leading-none">
+              {kpiMetrics.locationPercentage}%
+            </div>
+            <div className="text-[11px] font-medium text-gray-500 mt-0.5 truncate">
+              Storage Mapped
+            </div>
+          </div>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => {
+            setActiveTab('health');
+            setHealthSubTab('hygiene');
+            setHealthFilter('all');
+          }}
+          className="bg-white rounded-2xl p-3.5 border border-amber-200/80 shadow-xs flex items-center gap-3 text-left hover:bg-amber-50/40 transition group"
+        >
+          <div className="w-10 h-10 rounded-xl bg-amber-50 text-amber-600 flex items-center justify-center shrink-0 group-hover:scale-105 transition">
+            <AlertCircle className="w-5 h-5" />
+          </div>
+          <div className="min-w-0">
+            <div className="text-lg font-bold text-amber-700 leading-none">
+              {kpiMetrics.unlocatedCount}
+            </div>
+            <div className="text-[11px] font-medium text-gray-500 mt-0.5 truncate">
+              Needs Location
+            </div>
+          </div>
+        </button>
+      </div>
+
       <div className="bg-white rounded-2xl p-4 sm:p-5 border border-gray-200/80 shadow-xs space-y-3.5">
         <div className="flex items-start justify-between gap-3 flex-wrap">
           <div>
@@ -218,7 +296,6 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
           )}
         </div>
 
-        {/* Global Filter Pills */}
         <div className="flex items-center gap-2 flex-wrap pt-1">
           {(
             [
@@ -242,7 +319,6 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
           ))}
         </div>
 
-        {/* 4 Clinical Cadence Tabs */}
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1">
           {[
             {
@@ -336,9 +412,6 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
         </div>
       )}
 
-      {/* =====================================================================
-          TAB 1: MORNING HUDDLE
-      ===================================================================== */}
       {activeTab === 'huddle' && (
         <div className="space-y-4">
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
@@ -697,9 +770,6 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
         </div>
       )}
 
-      {/* =====================================================================
-          TAB 2: BURN & EXPIRATION
-      ===================================================================== */}
       {activeTab === 'burn' && (
         <div className="space-y-4">
           <div className="flex items-center gap-2 overflow-x-auto pb-1">
@@ -1139,9 +1209,6 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
         </div>
       )}
 
-      {/* =====================================================================
-          TAB 3: REVENUE & WASTE (Includes Cost Compare Sub-Tab)
-      ===================================================================== */}
       {activeTab === 'revenue' && (
         <div className="space-y-4">
           <div className="flex items-center gap-2 overflow-x-auto pb-1">
@@ -1469,9 +1536,6 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
         </div>
       )}
 
-      {/* =====================================================================
-          TAB 4: LAB HEALTH
-      ===================================================================== */}
       {activeTab === 'health' && (
         <div className="space-y-4">
           <div className="flex items-center gap-2 overflow-x-auto pb-1">
@@ -1687,7 +1751,6 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
         </div>
       )}
 
-      {/* Waste Event Case Investigation Modal */}
       {selectedWasteEvent && (
         <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/60 backdrop-blur-xs sm:p-4">
           <div className="w-full max-w-lg bg-white rounded-t-3xl sm:rounded-3xl shadow-2xl border border-gray-200 overflow-hidden max-h-[85vh] flex flex-col">

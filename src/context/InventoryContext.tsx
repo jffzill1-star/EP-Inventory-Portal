@@ -1,5 +1,5 @@
 import React, { createContext, useContext, useState, useEffect, useMemo, useRef } from 'react';
-import { doc, onSnapshot, setDoc, getDoc } from 'firebase/firestore';
+import { doc, onSnapshot, setDoc, getDoc, updateDoc } from 'firebase/firestore';
 import { db, isFirebaseConfigured } from '../lib/firebase';
 import { useAuth } from './AuthContext';
 import {
@@ -203,7 +203,7 @@ interface InventoryContextType {
   commitSmartFiles: (
     previews: SmartFilePreview[],
     mainInventoryMode: 'merge' | 'replace'
-  ) => SmartSyncResult;
+  ) => Promise<SmartSyncResult>;
   exportCSV: () => string;
   exportFullSnapshotJSON: () => string;
   importFullSnapshotJSON: (jsonText: string) => { success: boolean; error?: string };
@@ -233,7 +233,20 @@ const STORAGE_KEYS = {
   LOGS: 'ep_portal_logs_v1',
   SUBSTITUTES: 'ep_portal_substitutes_v1',
   ANALYTICS: 'ep_portal_analytics_v1',
+  ANALYTICS_VERSIONS: 'ep_portal_analytics_versions_v1',
 };
+
+type AnalyticsSliceKey = 'analytics' | 'monthlyUsage' | 'txFingerprints' | 'usagePacing';
+type BroadcastAnalyticsSlice = 'analytics' | 'monthlyUsage' | 'usagePacing';
+
+interface AnalyticsVersionsMap {
+  analytics?: string;
+  monthlyUsage?: string;
+  usagePacing?: string;
+}
+
+const MASTER_WRITE_DEBOUNCE_MS = 1200;
+const ANALYTICS_WRITE_DEBOUNCE_MS = 450;
 
 const INITIAL_SUB_ZONES = [
   ...DEFAULT_SECTIONS,
@@ -402,61 +415,245 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const initialHydrationDoneRef = useRef(false);
   const skipNextCloudWriteRef = useRef(false);
   const analyticsHydratedRef = useRef(false);
-  const skipNextAnalyticsWriteRef = useRef(false);
+  const seededMasterRef = useRef(false);
+  const legacyAnalyticsCheckedRef = useRef(false);
+  const txFingerprintsLoadedRef = useRef(false);
+  const dirtyAnalyticsSlicesRef = useRef<Set<AnalyticsSliceKey>>(new Set());
+  const localAnalyticsVersionsRef = useRef<AnalyticsVersionsMap>((() => {
+    try {
+      if (!localStorage.getItem(STORAGE_KEYS.ANALYTICS)) return {};
+      const saved = localStorage.getItem(STORAGE_KEYS.ANALYTICS_VERSIONS);
+      return saved ? (JSON.parse(saved) as AnalyticsVersionsMap) : {};
+    } catch {
+      return {};
+    }
+  })());
+  const analyticsVersionsStateRef = useRef<AnalyticsVersionsMap>({
+    ...localAnalyticsVersionsRef.current,
+  });
+  const pendingMasterPayloadRef = useRef<Record<string, unknown> | null>(null);
+  const masterWriteTimerRef = useRef<number | null>(null);
   const clientInstanceIdRef = useRef(
     `client-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`
   );
 
+  const persistLocalAnalyticsVersions = (next: AnalyticsVersionsMap) => {
+    localAnalyticsVersionsRef.current = next;
+    try {
+      localStorage.setItem(STORAGE_KEYS.ANALYTICS_VERSIONS, JSON.stringify(next));
+    } catch {
+      // ignore storage quota errors
+    }
+  };
+
+  const markAnalyticsDirty = (...slices: AnalyticsSliceKey[]) => {
+    slices.forEach((slice) => dirtyAnalyticsSlicesRef.current.add(slice));
+  };
+
+  const fetchAnalyticsSlice = async (
+    slice: BroadcastAnalyticsSlice,
+    expectedVersion?: string,
+    isCancelledFn?: () => boolean
+  ) => {
+    if (!isFirebaseConfigured || !db) return;
+    try {
+      const snap = await getDoc(doc(db, 'portalState', slice));
+      if (isCancelledFn?.() || !snap.exists()) {
+        if (expectedVersion) {
+          persistLocalAnalyticsVersions({
+            ...localAnalyticsVersionsRef.current,
+            [slice]: expectedVersion,
+          });
+        }
+        return;
+      }
+
+      const data = snap.data();
+      const resolvedVersion =
+        expectedVersion || (typeof data.updatedAt === 'string' ? data.updatedAt : undefined);
+
+      if (slice === 'analytics') {
+        const parsedCore =
+          (await parseCompressedFirestorePayload<Partial<AnalyticsState>>(data)) ||
+          (data as Partial<AnalyticsState>);
+        if (isCancelledFn?.()) return;
+
+        setAnalyticsState((prev) => ({
+          ...prev,
+          snapshots: Array.isArray(parsedCore.snapshots) ? parsedCore.snapshots : prev.snapshots,
+          lotSummaries: parsedCore.lotSummaries || prev.lotSummaries,
+          lotLastSyncedAt: parsedCore.lotLastSyncedAt || prev.lotLastSyncedAt,
+          transactionRollups: Array.isArray(parsedCore.transactionRollups)
+            ? parsedCore.transactionRollups
+            : prev.transactionRollups,
+          monthlyUsageRollups:
+            parsedCore.monthlyUsageRollups &&
+            Object.keys(parsedCore.monthlyUsageRollups).length > 0 &&
+            Object.keys(prev.monthlyUsageRollups || {}).length === 0
+              ? parsedCore.monthlyUsageRollups
+              : prev.monthlyUsageRollups,
+          seenTxFingerprints:
+            Array.isArray(parsedCore.seenTxFingerprints) &&
+            parsedCore.seenTxFingerprints.length > 0 &&
+            prev.seenTxFingerprints.length === 0
+              ? parsedCore.seenTxFingerprints
+              : prev.seenTxFingerprints,
+          txLastSyncedAt: parsedCore.txLastSyncedAt || prev.txLastSyncedAt,
+          failedScans: Array.isArray(parsedCore.failedScans)
+            ? parsedCore.failedScans
+            : prev.failedScans,
+          epHubMetadata: parsedCore.epHubMetadata || prev.epHubMetadata,
+          updatedAt: (data.updatedAt as string) || parsedCore.updatedAt,
+        }));
+      } else if (slice === 'monthlyUsage') {
+        const parsedMonthly =
+          await parseCompressedFirestorePayload<Record<string, MonthlyUsageRollup>>(data);
+        if (isCancelledFn?.() || !parsedMonthly) return;
+
+        setAnalyticsState((prev) => ({
+          ...prev,
+          monthlyUsageRollups: parsedMonthly,
+        }));
+      } else if (slice === 'usagePacing') {
+        const parsedPacing =
+          await parseCompressedFirestorePayload<Record<string, UsagePacingRecord>>(data);
+        if (isCancelledFn?.() || !parsedPacing) return;
+
+        setAnalyticsState((prev) => ({
+          ...prev,
+          usagePacing: parsedPacing,
+          usagePacingLastSyncedAt: (data.updatedAt as string) || prev.usagePacingLastSyncedAt,
+        }));
+      }
+
+      if (resolvedVersion) {
+        persistLocalAnalyticsVersions({
+          ...localAnalyticsVersionsRef.current,
+          [slice]: resolvedVersion,
+        });
+      }
+    } catch (err) {
+      console.warn(`Firestore ${slice} sync fetch error:`, err);
+    }
+  };
+
+  const ensureTxFingerprintsLoaded = async (): Promise<string[]> => {
+    if (txFingerprintsLoadedRef.current || !isFirebaseConfigured || !db) {
+      return analyticsState.seenTxFingerprints;
+    }
+    try {
+      const snap = await getDoc(doc(db, 'portalState', 'txFingerprints'));
+      txFingerprintsLoadedRef.current = true;
+      if (!snap.exists()) {
+        return analyticsState.seenTxFingerprints;
+      }
+      const parsedFps = await parseCompressedFirestorePayload<string[]>(snap.data());
+      if (Array.isArray(parsedFps)) {
+        setAnalyticsState((prev) => ({
+          ...prev,
+          seenTxFingerprints: parsedFps,
+        }));
+        return parsedFps;
+      }
+    } catch (err) {
+      console.warn('Firestore on-demand txFingerprints fetch error:', err);
+    }
+    return analyticsState.seenTxFingerprints;
+  };
+
   useEffect(() => {
     let unsubscribeMaster: (() => void) | null = null;
-    let unsubscribeAnalytics: (() => void) | null = null;
-    let unsubscribeMonthlyUsage: (() => void) | null = null;
-    let unsubscribeFingerprints: (() => void) | null = null;
-    let unsubscribeUsagePacing: (() => void) | null = null;
     let isCancelled = false;
+    const isCancelledFn = () => isCancelled;
 
     const initCloudSync = async () => {
       if (isFirebaseConfigured && db) {
         const masterDocRef = doc(db, 'portalState', 'master');
-        const analyticsDocRef = doc(db, 'portalState', 'analytics');
-        const monthlyUsageDocRef = doc(db, 'portalState', 'monthlyUsage');
-        const fingerprintsDocRef = doc(db, 'portalState', 'txFingerprints');
-        const usagePacingDocRef = doc(db, 'portalState', 'usagePacing');
 
         try {
           setIsSyncing(true);
-          const snap = await getDoc(masterDocRef);
 
-          if (!snap.exists() && !isCancelled) {
-            await setDoc(
-              masterDocRef,
-              stripUndefined({
-                supplies,
-                locations,
-                assets,
-                areas,
-                sections,
-                storageTypes,
-                flaggedItems,
-                auditLogs,
-                substituteLinks,
-                updatedAt: new Date().toISOString(),
-                updatedByClient: clientInstanceIdRef.current,
-              })
-            );
-          }
-
-          if (isCancelled) return;
-
+          // Single real-time listener on portalState/master (eliminates startup getDoc double-read
+          // and replaces 4 heavy analytics onSnapshot listeners with lightweight version stamps).
           unsubscribeMaster = onSnapshot(
             masterDocRef,
             (docSnap) => {
               setCloudConnected(true);
               initialHydrationDoneRef.current = true;
+              analyticsHydratedRef.current = true;
               setIsSyncing(false);
 
-              if (!docSnap.exists()) return;
+              if (!docSnap.exists()) {
+                if (!seededMasterRef.current && !isCancelled) {
+                  seededMasterRef.current = true;
+                  void setDoc(
+                    masterDocRef,
+                    stripUndefined({
+                      supplies,
+                      locations,
+                      assets,
+                      areas,
+                      sections,
+                      storageTypes,
+                      flaggedItems,
+                      auditLogs,
+                      substituteLinks,
+                      analyticsVersions: analyticsVersionsStateRef.current,
+                      updatedAt: new Date().toISOString(),
+                      updatedByClient: clientInstanceIdRef.current,
+                    })
+                  ).catch((err) => {
+                    console.warn('Failed to seed initial master doc:', err);
+                  });
+                }
+                return;
+              }
+
               const data = docSnap.data();
+              const remoteVersions = (data.analyticsVersions || undefined) as
+                | AnalyticsVersionsMap
+                | undefined;
+
+              if (remoteVersions) {
+                analyticsVersionsStateRef.current = {
+                  ...analyticsVersionsStateRef.current,
+                  ...remoteVersions,
+                };
+              }
+
+              // Sync only changed analytics slices on demand via version timestamps
+              if (remoteVersions) {
+                const slices: BroadcastAnalyticsSlice[] = [
+                  'analytics',
+                  'monthlyUsage',
+                  'usagePacing',
+                ];
+                const slicesToFetch = slices.filter((slice) => {
+                  const remoteVer = remoteVersions[slice];
+                  if (!remoteVer) return false;
+                  return remoteVer !== localAnalyticsVersionsRef.current[slice];
+                });
+
+                if (slicesToFetch.length > 0) {
+                  void Promise.all(
+                    slicesToFetch.map((slice) =>
+                      fetchAnalyticsSlice(slice, remoteVersions[slice], isCancelledFn)
+                    )
+                  );
+                }
+              } else if (!legacyAnalyticsCheckedRef.current) {
+                // Backwards-compatible one-time hydration for databases created before
+                // analyticsVersions stamping was enabled.
+                legacyAnalyticsCheckedRef.current = true;
+                const slices: BroadcastAnalyticsSlice[] = [
+                  'analytics',
+                  'monthlyUsage',
+                  'usagePacing',
+                ];
+                void Promise.all(
+                  slices.map((slice) => fetchAnalyticsSlice(slice, undefined, isCancelledFn))
+                );
+              }
 
               if (data.updatedByClient === clientInstanceIdRef.current) {
                 return;
@@ -496,124 +693,8 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
               console.warn('Firestore snapshot listener error:', err);
               setCloudConnected(false);
               initialHydrationDoneRef.current = true;
+              analyticsHydratedRef.current = true;
               setIsSyncing(false);
-            }
-          );
-
-          unsubscribeAnalytics = onSnapshot(
-            analyticsDocRef,
-            async (docSnap) => {
-              analyticsHydratedRef.current = true;
-              if (!docSnap.exists()) return;
-              const data = docSnap.data();
-              if (data.updatedByClient === clientInstanceIdRef.current) {
-                return;
-              }
-
-              const parsedCore =
-                (await parseCompressedFirestorePayload<Partial<AnalyticsState>>(data)) ||
-                (data as Partial<AnalyticsState>);
-
-              if (isCancelled) return;
-
-              skipNextAnalyticsWriteRef.current = true;
-              setAnalyticsState((prev) => ({
-                ...prev,
-                snapshots: Array.isArray(parsedCore.snapshots) ? parsedCore.snapshots : prev.snapshots,
-                lotSummaries: parsedCore.lotSummaries || prev.lotSummaries,
-                lotLastSyncedAt: parsedCore.lotLastSyncedAt || prev.lotLastSyncedAt,
-                transactionRollups: Array.isArray(parsedCore.transactionRollups)
-                  ? parsedCore.transactionRollups
-                  : prev.transactionRollups,
-                monthlyUsageRollups:
-                  parsedCore.monthlyUsageRollups &&
-                  Object.keys(parsedCore.monthlyUsageRollups).length > 0 &&
-                  Object.keys(prev.monthlyUsageRollups || {}).length === 0
-                    ? parsedCore.monthlyUsageRollups
-                    : prev.monthlyUsageRollups,
-                seenTxFingerprints:
-                  Array.isArray(parsedCore.seenTxFingerprints) &&
-                  parsedCore.seenTxFingerprints.length > 0 &&
-                  prev.seenTxFingerprints.length === 0
-                    ? parsedCore.seenTxFingerprints
-                    : prev.seenTxFingerprints,
-                txLastSyncedAt: parsedCore.txLastSyncedAt || prev.txLastSyncedAt,
-                failedScans: Array.isArray(parsedCore.failedScans)
-                  ? parsedCore.failedScans
-                  : prev.failedScans,
-                epHubMetadata: parsedCore.epHubMetadata || prev.epHubMetadata,
-                updatedAt: (data.updatedAt as string) || parsedCore.updatedAt,
-              }));
-            },
-            (err) => {
-              console.warn('Firestore analytics listener error:', err);
-              analyticsHydratedRef.current = true;
-            }
-          );
-
-          unsubscribeMonthlyUsage = onSnapshot(
-            monthlyUsageDocRef,
-            async (docSnap) => {
-              if (!docSnap.exists()) return;
-              const data = docSnap.data();
-              if (data.updatedByClient === clientInstanceIdRef.current) return;
-
-              const parsedMonthly =
-                await parseCompressedFirestorePayload<Record<string, MonthlyUsageRollup>>(data);
-              if (isCancelled || !parsedMonthly) return;
-
-              skipNextAnalyticsWriteRef.current = true;
-              setAnalyticsState((prev) => ({
-                ...prev,
-                monthlyUsageRollups: parsedMonthly,
-              }));
-            },
-            (err) => {
-              console.warn('Firestore monthlyUsage listener error:', err);
-            }
-          );
-
-          unsubscribeFingerprints = onSnapshot(
-            fingerprintsDocRef,
-            async (docSnap) => {
-              if (!docSnap.exists()) return;
-              const data = docSnap.data();
-              if (data.updatedByClient === clientInstanceIdRef.current) return;
-
-              const parsedFps = await parseCompressedFirestorePayload<string[]>(data);
-              if (isCancelled || !Array.isArray(parsedFps)) return;
-
-              skipNextAnalyticsWriteRef.current = true;
-              setAnalyticsState((prev) => ({
-                ...prev,
-                seenTxFingerprints: parsedFps,
-              }));
-            },
-            (err) => {
-              console.warn('Firestore txFingerprints listener error:', err);
-            }
-          );
-
-          unsubscribeUsagePacing = onSnapshot(
-            usagePacingDocRef,
-            async (docSnap) => {
-              if (!docSnap.exists()) return;
-              const data = docSnap.data();
-              if (data.updatedByClient === clientInstanceIdRef.current) return;
-
-              const parsedPacing =
-                await parseCompressedFirestorePayload<Record<string, UsagePacingRecord>>(data);
-              if (isCancelled || !parsedPacing) return;
-
-              skipNextAnalyticsWriteRef.current = true;
-              setAnalyticsState((prev) => ({
-                ...prev,
-                usagePacing: parsedPacing,
-                usagePacingLastSyncedAt: data.updatedAt as string | undefined,
-              }));
-            },
-            (err) => {
-              console.warn('Firestore usagePacing listener error:', err);
             }
           );
         } catch (err) {
@@ -668,10 +749,66 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     return () => {
       isCancelled = true;
       if (unsubscribeMaster) unsubscribeMaster();
-      if (unsubscribeAnalytics) unsubscribeAnalytics();
-      if (unsubscribeMonthlyUsage) unsubscribeMonthlyUsage();
-      if (unsubscribeFingerprints) unsubscribeFingerprints();
-      if (unsubscribeUsagePacing) unsubscribeUsagePacing();
+    };
+  }, []);
+
+  const flushPendingMasterWrite = async () => {
+    if (masterWriteTimerRef.current !== null) {
+      window.clearTimeout(masterWriteTimerRef.current);
+      masterWriteTimerRef.current = null;
+    }
+
+    const payload = pendingMasterPayloadRef.current;
+    if (!payload) return;
+    pendingMasterPayloadRef.current = null;
+
+    if (isFirebaseConfigured && db) {
+      try {
+        setIsSyncing(true);
+        await setDoc(doc(db, 'portalState', 'master'), payload);
+        setCloudConnected(true);
+      } catch (err) {
+        console.error('Failed to write to Firestore:', err);
+        setCloudConnected(false);
+      } finally {
+        setIsSyncing(false);
+      }
+      return;
+    }
+
+    try {
+      await fetch('/api/state', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+    } catch {
+      // Offline
+    }
+  };
+
+  // Flush any batched master edits if the user backgrounds or closes the tab
+  useEffect(() => {
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden' && pendingMasterPayloadRef.current) {
+        void flushPendingMasterWrite();
+      }
+    };
+    const handlePageHide = () => {
+      if (pendingMasterPayloadRef.current) {
+        void flushPendingMasterWrite();
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('pagehide', handlePageHide);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('pagehide', handlePageHide);
+      if (masterWriteTimerRef.current !== null) {
+        window.clearTimeout(masterWriteTimerRef.current);
+        masterWriteTimerRef.current = null;
+      }
     };
   }, []);
 
@@ -696,47 +833,28 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       return;
     }
 
-    const timer = window.setTimeout(async () => {
-      const payload = stripUndefined({
-        supplies,
-        locations,
-        assets,
-        areas,
-        sections,
-        storageTypes,
-        flaggedItems,
-        auditLogs,
-        substituteLinks,
-        updatedAt: new Date().toISOString(),
-        updatedByClient: clientInstanceIdRef.current,
-      });
+    pendingMasterPayloadRef.current = stripUndefined({
+      supplies,
+      locations,
+      assets,
+      areas,
+      sections,
+      storageTypes,
+      flaggedItems,
+      auditLogs,
+      substituteLinks,
+      analyticsVersions: analyticsVersionsStateRef.current,
+      updatedAt: new Date().toISOString(),
+      updatedByClient: clientInstanceIdRef.current,
+    });
 
-      if (isFirebaseConfigured && db) {
-        try {
-          setIsSyncing(true);
-          await setDoc(doc(db, 'portalState', 'master'), payload);
-          setCloudConnected(true);
-        } catch (err) {
-          console.error('Failed to write to Firestore:', err);
-          setCloudConnected(false);
-        } finally {
-          setIsSyncing(false);
-        }
-        return;
-      }
+    if (masterWriteTimerRef.current !== null) {
+      window.clearTimeout(masterWriteTimerRef.current);
+    }
 
-      try {
-        await fetch('/api/state', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload),
-        });
-      } catch {
-        // Offline
-      }
-    }, 200);
-
-    return () => window.clearTimeout(timer);
+    masterWriteTimerRef.current = window.setTimeout(() => {
+      void flushPendingMasterWrite();
+    }, MASTER_WRITE_DEBOUNCE_MS);
   }, [
     supplies,
     locations,
@@ -758,12 +876,13 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     }
 
     if (!analyticsHydratedRef.current) return;
-    if (skipNextAnalyticsWriteRef.current) {
-      skipNextAnalyticsWriteRef.current = false;
-      return;
-    }
+    if (dirtyAnalyticsSlicesRef.current.size === 0) return;
 
     const timer = window.setTimeout(async () => {
+      const slicesToWrite = Array.from(dirtyAnalyticsSlicesRef.current);
+      if (slicesToWrite.length === 0) return;
+      dirtyAnalyticsSlicesRef.current.clear();
+
       if (isFirebaseConfigured && db) {
         const now = new Date().toISOString();
         const clientId = clientInstanceIdRef.current;
@@ -777,45 +896,81 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
         try {
           const writes: Promise<void>[] = [];
+          const nextVersions: AnalyticsVersionsMap = {
+            ...analyticsVersionsStateRef.current,
+          };
+          let broadcastVersionChanged = false;
 
-          writes.push(
-            buildCompressedFirestorePayload(coreAnalytics, now, clientId).then((payload) =>
-              setDoc(doc(db!, 'portalState', 'analytics'), payload)
-            )
-          );
-
-          if (monthlyUsageRollups && Object.keys(monthlyUsageRollups).length > 0) {
+          if (slicesToWrite.includes('analytics')) {
             writes.push(
-              buildCompressedFirestorePayload(monthlyUsageRollups, now, clientId).then((payload) =>
-                setDoc(doc(db!, 'portalState', 'monthlyUsage'), payload)
+              buildCompressedFirestorePayload(coreAnalytics, now, clientId).then((payload) =>
+                setDoc(doc(db!, 'portalState', 'analytics'), payload)
+              )
+            );
+            nextVersions.analytics = now;
+            broadcastVersionChanged = true;
+          }
+
+          if (slicesToWrite.includes('monthlyUsage')) {
+            writes.push(
+              buildCompressedFirestorePayload(monthlyUsageRollups || {}, now, clientId).then(
+                (payload) => setDoc(doc(db!, 'portalState', 'monthlyUsage'), payload)
+              )
+            );
+            nextVersions.monthlyUsage = now;
+            broadcastVersionChanged = true;
+          }
+
+          if (slicesToWrite.includes('txFingerprints')) {
+            writes.push(
+              buildCompressedFirestorePayload(seenTxFingerprints || [], now, clientId).then(
+                (payload) => setDoc(doc(db!, 'portalState', 'txFingerprints'), payload)
               )
             );
           }
 
-          if (Array.isArray(seenTxFingerprints) && seenTxFingerprints.length > 0) {
+          if (slicesToWrite.includes('usagePacing')) {
+            const pacingVer = usagePacingLastSyncedAt || now;
             writes.push(
-              buildCompressedFirestorePayload(seenTxFingerprints, now, clientId).then((payload) =>
-                setDoc(doc(db!, 'portalState', 'txFingerprints'), payload)
+              buildCompressedFirestorePayload(usagePacing || {}, pacingVer, clientId).then(
+                (payload) => setDoc(doc(db!, 'portalState', 'usagePacing'), payload)
               )
             );
-          }
-
-          if (usagePacing && Object.keys(usagePacing).length > 0) {
-            writes.push(
-              buildCompressedFirestorePayload(
-                usagePacing,
-                usagePacingLastSyncedAt || now,
-                clientId
-              ).then((payload) => setDoc(doc(db!, 'portalState', 'usagePacing'), payload))
-            );
+            nextVersions.usagePacing = pacingVer;
+            broadcastVersionChanged = true;
           }
 
           await Promise.all(writes);
+
+          if (broadcastVersionChanged) {
+            analyticsVersionsStateRef.current = nextVersions;
+            persistLocalAnalyticsVersions({
+              ...localAnalyticsVersionsRef.current,
+              ...nextVersions,
+            });
+
+            // If a master write is already queued, fold the version stamp into it (0 extra writes).
+            // Otherwise, send a tiny field-level updateDoc so all connected clients auto-sync immediately.
+            if (pendingMasterPayloadRef.current && masterWriteTimerRef.current !== null) {
+              pendingMasterPayloadRef.current = {
+                ...pendingMasterPayloadRef.current,
+                analyticsVersions: nextVersions,
+              };
+            } else {
+              await updateDoc(doc(db!, 'portalState', 'master'), {
+                analyticsVersions: nextVersions,
+                updatedAt: now,
+                updatedByClient: clientId,
+              }).catch(() => {
+                // Ignore if master document has not been created yet
+              });
+            }
+          }
         } catch (err) {
           console.error('Failed to write compressed analytics to Firestore:', err);
         }
       }
-    }, 350);
+    }, ANALYTICS_WRITE_DEBOUNCE_MS);
 
     return () => window.clearTimeout(timer);
   }, [analyticsState]);
@@ -1262,6 +1417,7 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   };
 
   const logFailedScan = (rawCode: string, extractedGtin?: string, linkedCatalogNo?: string) => {
+    markAnalyticsDirty('analytics');
     setAnalyticsState((prev) => ({
       ...prev,
       failedScans: [
@@ -1735,6 +1891,7 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     setSupplies([]);
     setLocations([]);
     setSubstituteLinks([]);
+    markAnalyticsDirty('analytics', 'monthlyUsage', 'txFingerprints', 'usagePacing');
     setAnalyticsState(EMPTY_ANALYTICS_STATE);
     logAction('Database Wiped', 'Active inventory database wiped by Administrator');
   };
@@ -1748,6 +1905,7 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     setStorageTypes(DEFAULT_POSITION_PREFIXES);
     setFlaggedItems([]);
     setSubstituteLinks([]);
+    markAnalyticsDirty('analytics', 'monthlyUsage', 'txFingerprints', 'usagePacing');
     setAnalyticsState(EMPTY_ANALYTICS_STATE);
     logAction('Defaults Restored', 'Restored initial clinical catalog, assets, and mappings');
   };
@@ -2021,6 +2179,7 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       const swept = applyAutoArchiveRule(res.nextSupplies);
       setSupplies(swept.nextSupplies);
       const todaySnap = buildDailySnapshot(swept.nextSupplies, getTodayDateString());
+      markAnalyticsDirty('analytics');
       setAnalyticsState((prev) => ({
         ...prev,
         snapshots: mergeInventorySnapshots(prev.snapshots, todaySnap),
@@ -2048,13 +2207,26 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     return { added: res.added, updated: res.updated, errors: res.errors };
   };
 
-  const commitSmartFiles = (
+  const commitSmartFiles = async (
     previews: SmartFilePreview[],
     mainInventoryMode: 'merge' | 'replace'
-  ): SmartSyncResult => {
+  ): Promise<SmartSyncResult> => {
     let workingSupplies = [...supplies];
     let workingAnalytics: AnalyticsState = { ...analyticsState };
     const result: SmartSyncResult = { errors: [] };
+    const touchedSlices = new Set<AnalyticsSliceKey>();
+
+    // Load deduplication fingerprints on demand ONLY when a Transaction Detail CSV is being imported
+    const hasTransactionFile = previews.some(
+      (f) => f.kind === 'transaction_detail' && Boolean(f.csvText)
+    );
+    if (hasTransactionFile) {
+      const loadedFingerprints = await ensureTxFingerprintsLoaded();
+      workingAnalytics = {
+        ...workingAnalytics,
+        seenTxFingerprints: loadedFingerprints,
+      };
+    }
 
     const allDiffs: AuditItemDiff[] = [];
     const combinedCategoryBreakdown: Record<string, number> = {};
@@ -2085,6 +2257,7 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           ...workingAnalytics,
           snapshots: mergeInventorySnapshots(workingAnalytics.snapshots, snap),
         };
+        touchedSlices.add('analytics');
         result.mainInventory = {
           added: res.added,
           updated: res.updated,
@@ -2106,6 +2279,7 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             lotSummaries: lotRes.lotSummaries,
             lotLastSyncedAt: new Date().toISOString(),
           };
+          touchedSlices.add('analytics');
           result.lotExpiration = {
             skusUpdated: Object.keys(lotRes.lotSummaries).length,
             expiring60dUnits: lotRes.expiring60dUnits,
@@ -2130,6 +2304,9 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           seenTxFingerprints: txRes.seenFingerprints,
           txLastSyncedAt: new Date().toISOString(),
         };
+        touchedSlices.add('analytics');
+        touchedSlices.add('monthlyUsage');
+        touchedSlices.add('txFingerprints');
         Object.entries(txRes.monthlyArchiveRows || {}).forEach(([mk, rows]) => {
           if (!pendingCloudArchiveRows[mk]) pendingCloudArchiveRows[mk] = [];
           pendingCloudArchiveRows[mk].push(...rows);
@@ -2196,6 +2373,7 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             },
             usagePacingLastSyncedAt: new Date().toISOString(),
           };
+          touchedSlices.add('usagePacing');
           result.usagePacing = {
             skusUpdated: skuCount,
             withLastUsedDate: pacingRes.withLastUsedDate,
@@ -2214,7 +2392,10 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
     const swept = applyAutoArchiveRule(workingSupplies);
     setSupplies(swept.nextSupplies);
-    setAnalyticsState(workingAnalytics);
+    if (touchedSlices.size > 0) {
+      markAnalyticsDirty(...Array.from(touchedSlices));
+      setAnalyticsState(workingAnalytics);
+    }
 
     if (Object.keys(pendingCloudArchiveRows).length > 0) {
       archiveMonthlyTransactionsToCloud(pendingCloudArchiveRows).catch((err) => {
@@ -2323,10 +2504,31 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         setSubstituteLinks(parsed.substituteLinks);
       }
       if (parsed.analyticsState) {
-        setAnalyticsState({
+        const nextAnalytics = {
           ...EMPTY_ANALYTICS_STATE,
           ...parsed.analyticsState,
-        });
+        };
+        const restoreSlices: AnalyticsSliceKey[] = ['analytics'];
+        if (
+          nextAnalytics.monthlyUsageRollups &&
+          Object.keys(nextAnalytics.monthlyUsageRollups).length > 0
+        ) {
+          restoreSlices.push('monthlyUsage');
+        }
+        if (
+          Array.isArray(nextAnalytics.seenTxFingerprints) &&
+          nextAnalytics.seenTxFingerprints.length > 0
+        ) {
+          restoreSlices.push('txFingerprints');
+        }
+        if (
+          nextAnalytics.usagePacing &&
+          Object.keys(nextAnalytics.usagePacing).length > 0
+        ) {
+          restoreSlices.push('usagePacing');
+        }
+        markAnalyticsDirty(...restoreSlices);
+        setAnalyticsState(nextAnalytics);
       }
       logAction(
         'Full Backup Restored',

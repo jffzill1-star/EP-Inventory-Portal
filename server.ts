@@ -88,6 +88,9 @@ interface GudidLookupResult {
   packageDIs?: string[];
 }
 
+const MAX_GUDID_CACHE_ENTRIES = 2000;
+const MAX_SUBSTITUTE_CACHE_ENTRIES = 500;
+
 const gudidCache = new Map<string, GudidLookupResult>();
 const substituteSearchCache = new Map<
   string,
@@ -98,6 +101,58 @@ const substituteSearchCache = new Map<
     modelUsed?: string;
   }
 >();
+
+function setBoundedCache<K, V>(map: Map<K, V>, key: K, value: V, maxEntries: number) {
+  if (map.has(key)) {
+    map.delete(key);
+  } else if (map.size >= maxEntries) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey !== undefined) {
+      map.delete(oldestKey);
+    }
+  }
+  map.set(key, value);
+}
+
+function createSlidingWindowRateLimiter(maxRequests: number, windowMs: number) {
+  const hitsByClient = new Map<string, number[]>();
+
+  return (clientKey: string): boolean => {
+    const now = Date.now();
+    const cutoff = now - windowMs;
+    const existing = hitsByClient.get(clientKey) || [];
+    const recent = existing.filter((ts) => ts > cutoff);
+
+    if (recent.length >= maxRequests) {
+      hitsByClient.set(clientKey, recent);
+      return false;
+    }
+
+    recent.push(now);
+    hitsByClient.set(clientKey, recent);
+
+    if (hitsByClient.size > 1000) {
+      for (const [key, timestamps] of hitsByClient.entries()) {
+        if (timestamps.length === 0 || timestamps[timestamps.length - 1] <= cutoff) {
+          hitsByClient.delete(key);
+        }
+      }
+    }
+
+    return true;
+  };
+}
+
+const allowAiSubstituteSearch = createSlidingWindowRateLimiter(12, 60 * 1000);
+const allowBulkGudidEnrich = createSlidingWindowRateLimiter(3, 5 * 60 * 1000);
+
+function getClientRateKey(req: express.Request): string {
+  const forwarded = req.headers['x-forwarded-for'];
+  if (typeof forwarded === 'string' && forwarded.trim()) {
+    return forwarded.split(',')[0].trim();
+  }
+  return req.ip || req.socket.remoteAddress || 'unknown';
+}
 
 function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
   return new Promise((resolve, reject) => {
@@ -183,7 +238,7 @@ async function queryFdaGudidByDI(rawGtin: string): Promise<GudidLookupResult | n
         packageDIs,
       };
 
-      gudidCache.set(gtin14, result);
+      setBoundedCache(gudidCache, gtin14, result, MAX_GUDID_CACHE_ENTRIES);
       return result;
     } catch {
       // Ignore individual network timeout and continue
@@ -270,6 +325,12 @@ async function startServer() {
   });
 
   app.post('/api/udi-bulk-enrich', async (req, res) => {
+    if (!allowBulkGudidEnrich(getClientRateKey(req))) {
+      return res.status(429).json({
+        error: 'Bulk FDA GUDID sync is rate-limited to protect quotas. Please wait a few minutes and try again.',
+      });
+    }
+
     const incomingSupplies: SupplyRecord[] = Array.isArray(req.body?.supplies)
       ? req.body.supplies
       : readPersistedState()?.supplies || [];
@@ -384,6 +445,15 @@ async function startServer() {
       .toUpperCase()}`;
     if (substituteSearchCache.has(cacheKey)) {
       return res.json(substituteSearchCache.get(cacheKey));
+    }
+
+    if (!allowAiSubstituteSearch(getClientRateKey(req))) {
+      return res.json({
+        summary:
+          'AI substitute lookup rate limit reached for this minute to preserve API quotas. Use the direct Google & FDA GUDID links below or retry in a moment.',
+        candidates: [],
+        sources: directLinks,
+      });
     }
 
     const ai = new GoogleGenAI({ apiKey });
@@ -524,19 +594,65 @@ Return ONLY valid JSON (no markdown):
       modelUsed,
     };
 
-    substituteSearchCache.set(cacheKey, payload);
+    setBoundedCache(
+      substituteSearchCache,
+      cacheKey,
+      payload,
+      MAX_SUBSTITUTE_CACHE_ENTRIES
+    );
     return res.json(payload);
   });
 
   const httpServer = http.createServer(app);
 
+  const distPath = path.resolve(process.cwd(), 'dist');
   const isProd =
+    process.env.NODE_ENV !== 'development' &&
     (process.env.NODE_ENV === 'production' ||
-      process.env.npm_lifecycle_event === 'start' ||
-      Boolean(process.env.K_SERVICE)) &&
-    fs.existsSync(path.resolve(process.cwd(), 'dist'));
+      process.env.npm_lifecycle_event === 'start') &&
+    fs.existsSync(distPath);
 
   if (!isProd) {
+    // In development / preview, ensure any previously installed production service worker
+    // immediately skips waiting, clears stale Cache Storage entries, unregisters itself,
+    // and reloads controlled windows to load live source files.
+    const devSwKillerScript = `
+self.addEventListener('install', () => {
+  self.skipWaiting();
+});
+self.addEventListener('activate', (event) => {
+  event.waitUntil((async () => {
+    try {
+      const keys = await caches.keys();
+      await Promise.all(keys.map((key) => caches.delete(key)));
+    } catch {}
+    try {
+      await self.registration.unregister();
+    } catch {}
+    try {
+      const clients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+      for (const client of clients) {
+        if ('navigate' in client && client.url) {
+          client.navigate(client.url);
+        }
+      }
+    } catch {}
+  })());
+});
+`.trim();
+
+    app.get(['/sw.js', '/dev-sw.js'], (_req, res) => {
+      res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+      res.send(devSwKillerScript);
+    });
+
+    app.get('/registerSW.js', (_req, res) => {
+      res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+      res.send('// Service worker disabled in development mode\n');
+    });
+
     const hmrDisabled = process.env.DISABLE_HMR === 'true';
     const vite = await createViteServer({
       server: {
@@ -547,9 +663,23 @@ Return ONLY valid JSON (no markdown):
     });
     app.use(vite.middlewares);
   } else {
-    const distPath = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distPath));
+    app.use(
+      express.static(distPath, {
+        setHeaders: (res, filePath) => {
+          const baseName = path.basename(filePath);
+          if (
+            baseName === 'index.html' ||
+            baseName === 'sw.js' ||
+            baseName === 'registerSW.js' ||
+            baseName === 'manifest.webmanifest'
+          ) {
+            res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+          }
+        },
+      })
+    );
     app.get('*', (_req, res) => {
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
       res.sendFile(path.join(distPath, 'index.html'));
     });
   }

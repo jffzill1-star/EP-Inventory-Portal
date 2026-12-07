@@ -57,7 +57,7 @@ interface ProductDetailViewProps {
   catalogNo: string;
   onBack: () => void;
   onOpenProduct: (catalogNo: string) => void;
-  onSearchSubmit: (query: string) => void;
+  onSearchSubmit: (query: string, includeArchived?: boolean) => void;
   onFilterByPhysician: (physicianName: string) => void;
   onOpenBarcodeScanner: () => void;
   onOpenLabelScanner: () => void;

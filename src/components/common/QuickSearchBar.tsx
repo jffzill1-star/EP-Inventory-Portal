@@ -5,7 +5,7 @@ import { searchSupplies } from '../../utils/inventoryLogic';
 
 interface QuickSearchBarProps {
   onSelectProduct: (catalogNo: string) => void;
-  onSearchSubmit?: (query: string) => void;
+  onSearchSubmit?: (query: string, includeArchived?: boolean) => void;
   onOpenBarcodeScanner?: () => void;
   onOpenLabelScanner?: () => void;
   activeMode?: 'barcode' | 'label';
@@ -55,12 +55,13 @@ export const QuickSearchBar: React.FC<QuickSearchBarProps> = ({
     onSelectProduct(nextCatalogNo);
   };
 
-  const handleSubmitSearch = () => {
+  const handleSubmitSearch = (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
     const trimmed = quickQuery.trim();
     if (!trimmed) {
       searchInputRef.current?.blur();
       setSearchFocused(false);
-      if (onSearchSubmit) onSearchSubmit('');
+      if (onSearchSubmit) onSearchSubmit('', includeArchived);
       return;
     }
 
@@ -69,7 +70,7 @@ export const QuickSearchBar: React.FC<QuickSearchBarProps> = ({
       setSearchFocused(false);
       setShowAllMatches(false);
       setQuickQuery('');
-      onSearchSubmit(trimmed);
+      onSearchSubmit(trimmed, includeArchived);
     } else {
       setShowAllMatches(true);
       setSearchFocused(true);
@@ -78,7 +79,8 @@ export const QuickSearchBar: React.FC<QuickSearchBarProps> = ({
 
   return (
     <div className="relative z-30 space-y-1.5">
-      <div
+      <form
+        onSubmit={handleSubmitSearch}
         className={`flex items-center w-full h-12 pl-4 pr-2 bg-white rounded-full border transition-all ${
           searchFocused
             ? 'border-[#0078D4] ring-2 ring-[#0078D4]/20 shadow-md'
@@ -87,19 +89,14 @@ export const QuickSearchBar: React.FC<QuickSearchBarProps> = ({
       >
         <input
           ref={searchInputRef}
-          type="text"
+          type="search"
+          enterKeyHint="search"
           value={quickQuery}
           onFocus={() => setSearchFocused(true)}
           onBlur={() => setTimeout(() => setSearchFocused(false), 180)}
           onChange={(e) => {
             setQuickQuery(e.target.value);
             setShowAllMatches(false);
-          }}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter') {
-              e.preventDefault();
-              handleSubmitSearch();
-            }
           }}
           placeholder="Search Cat #, item, alias, or scan..."
           className="flex-1 min-w-0 bg-transparent text-sm font-medium text-gray-800 placeholder:text-gray-400 focus:outline-none"
@@ -122,11 +119,8 @@ export const QuickSearchBar: React.FC<QuickSearchBarProps> = ({
 
         <div className="flex items-center gap-0.5 pl-1 border-l border-gray-100 shrink-0">
           <button
-            type="button"
-            onMouseDown={(e) => {
-              e.preventDefault();
-              handleSubmitSearch();
-            }}
+            type="submit"
+            onMouseDown={(e) => e.preventDefault()}
             aria-label="Search inventory"
             title="Search inventory"
             className="p-2 rounded-full text-gray-600 hover:bg-gray-100 active:bg-gray-200 transition"
@@ -170,7 +164,7 @@ export const QuickSearchBar: React.FC<QuickSearchBarProps> = ({
             <ScanBarcode className="w-5 h-5" />
           </button>
         </div>
-      </div>
+      </form>
 
       {/* Include Archived Supplies Radial Toggle */}
       <div className="flex items-center justify-end px-2">

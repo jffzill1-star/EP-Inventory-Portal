@@ -27,6 +27,7 @@ import {
   Barcode,
   Archive,
   ChevronRight,
+  RefreshCw,
 } from 'lucide-react';
 import { useInventory, HierarchyCategory } from '../../context/InventoryContext';
 import { useAuth } from '../../context/AuthContext';
@@ -34,6 +35,7 @@ import { UserRoleManager } from '../admin/UserRoleManager';
 import { ActivityDetailModal } from '../common/ActivityDetailModal';
 import { DEFAULT_ASSET_TYPES } from '../../utils/inventoryLogic';
 import { inspectSmartFiles } from '../../utils/qsightAnalyticsParsers';
+import { resetAppCacheAndReload } from '../../utils/pwaCache';
 import {
   UserRole,
   SmartFilePreview,
@@ -169,6 +171,8 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
 
   const [snapshotStatus, setSnapshotStatus] = useState<string | null>(null);
   const [gudidSyncResult, setGudidSyncResult] = useState<string | null>(null);
+  const [isResettingCache, setIsResettingCache] = useState(false);
+  const [cacheResetStatus, setCacheResetStatus] = useState<string | null>(null);
   const [confirmWipe, setConfirmWipe] = useState(false);
 
   const availableZones = useMemo(() => {
@@ -225,10 +229,10 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
     }
   };
 
-  const handleConfirmSmartSync = () => {
+  const handleConfirmSmartSync = async () => {
     const valid = stagedPreviews.filter((p) => p.kind !== 'unknown');
     if (valid.length === 0) return;
-    const res = commitSmartFiles(valid, csvMode);
+    const res = await commitSmartFiles(valid, csvMode);
     setSmartSyncResult(res);
     setStagedPreviews([]);
   };
@@ -335,6 +339,20 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
       );
     } else {
       setGudidSyncResult(res.error || 'FDA GUDID sync failed.');
+    }
+  };
+
+  const handleResetAppCache = async () => {
+    if (isResettingCache) return;
+    setIsResettingCache(true);
+    setCacheResetStatus(
+      'Clearing browser UI cache and service workers (cloud & local inventory data remain safe)...'
+    );
+    try {
+      await resetAppCacheAndReload();
+    } catch {
+      setIsResettingCache(false);
+      setCacheResetStatus('Unable to clear cache automatically. Please refresh the browser tab.');
     }
   };
 
@@ -704,7 +722,24 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
                 <Archive className="w-3.5 h-3.5" />
                 <span>Run 365-Day Auto-Archive Sweep</span>
               </button>
+
+              <button
+                type="button"
+                onClick={handleResetAppCache}
+                disabled={isResettingCache}
+                title="Clears cached app UI bundles and service workers without deleting inventory data"
+                className="px-3 py-2 bg-sky-50 hover:bg-sky-100 text-[#0078D4] border border-sky-200 font-bold text-xs rounded-xl flex items-center gap-1.5 disabled:opacity-60 transition"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${isResettingCache ? 'animate-spin' : ''}`} />
+                <span>{isResettingCache ? 'Clearing Cache...' : 'Reset App Cache & Reload'}</span>
+              </button>
             </div>
+
+            {cacheResetStatus && (
+              <div className="p-3 rounded-xl bg-sky-50 border border-sky-200 text-xs font-bold text-sky-900">
+                {cacheResetStatus}
+              </div>
+            )}
 
             {autoArchiveMsg && (
               <div className="p-3 rounded-xl bg-slate-100 border border-slate-300 text-xs font-bold text-slate-900">

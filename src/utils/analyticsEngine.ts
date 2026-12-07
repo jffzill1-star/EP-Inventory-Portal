@@ -788,9 +788,10 @@ export function computeAnalyticsReports(
           const sup = supplyByCat.get(cat)!;
           const unitCost = getSupplyUnitCost(sup, analytics);
           const par = sup.parLevel || 0;
+          const stockStatus = getStockStatus(sup.quantityOnHand, sup.parLevel).status;
           const isLow =
             unitCost >= 100
-              ? getStockStatus(sup.quantityOnHand, sup.parLevel).status !== 'ok'
+              ? stockStatus === 'low' || stockStatus === 'critical'
               : isUnder50PctPar(sup);
           return {
             catalogNo: sup.catalogNo,

@@ -20,6 +20,7 @@ import {
   Users,
   Calendar,
   FlaskConical,
+  Sparkles,
 } from 'lucide-react';
 import { useInventory } from '../../context/InventoryContext';
 import { getStockStatus, searchSupplies } from '../../utils/inventoryLogic';
@@ -30,6 +31,8 @@ interface InventoryListViewProps {
   onAssignLocation: (catalogNo: string) => void;
   initialFilter?: string;
   initialQuery?: string;
+  initialIncludeArchived?: boolean;
+  searchSubmissionId?: number;
   onQueryChange?: (query: string) => void;
   initialPhysician?: string;
   onPhysicianChange?: (physician: string) => void;
@@ -95,6 +98,7 @@ const SORT_FIELD_LABELS: Record<SortField, string> = {
 
 // Module-level cache so filters, chained sorts, and scroll position survive product detail navigation
 let persistedViewState: PersistedInventoryViewState | null = null;
+let lastHandledSearchSubmissionId = 0;
 
 function formatCurrency(val: number): string {
   return new Intl.NumberFormat('en-US', {
@@ -116,6 +120,8 @@ export const InventoryListView: React.FC<InventoryListViewProps> = ({
   onAssignLocation,
   initialFilter,
   initialQuery = '',
+  initialIncludeArchived = false,
+  searchSubmissionId = 0,
   onQueryChange,
   initialPhysician = '',
   onPhysicianChange,
@@ -135,39 +141,46 @@ export const InventoryListView: React.FC<InventoryListViewProps> = ({
   const canManageLocations =
     activeRole === 'Inventory Coordinator' || activeRole === 'Administrator';
 
+  const isFreshSearchOnMount =
+    searchSubmissionId > 0 && searchSubmissionId !== lastHandledSearchSubmissionId;
+  const restoredState = isFreshSearchOnMount ? null : persistedViewState;
+
   const [searchTerm, setSearchTerm] = useState(initialQuery);
-  const [includeArchivedInSearch, setIncludeArchivedInSearch] = useState(
-    () => persistedViewState?.includeArchivedInSearch ?? false
+  const [includeArchivedInSearch, setIncludeArchivedInSearch] = useState(() =>
+    isFreshSearchOnMount
+      ? Boolean(initialIncludeArchived)
+      : restoredState?.includeArchivedInSearch ?? false
   );
   const [statusFilter, setStatusFilter] = useState<string>(() => {
-    if (persistedViewState) return persistedViewState.statusFilter;
+    if (isFreshSearchOnMount) return 'all';
+    if (restoredState) return restoredState.statusFilter;
     return initialFilter === 'inventory-unlocated' ? 'unlocated' : 'all';
   });
   const [deptFilter, setDeptFilter] = useState<'All' | 'EP' | 'Cath Lab' | 'IR' | 'General'>(
-    () => persistedViewState?.deptFilter ?? 'All'
+    () => (isFreshSearchOnMount ? 'All' : restoredState?.deptFilter ?? 'All')
   );
   const [zoneFilter, setZoneFilter] = useState<string>(
-    () => persistedViewState?.zoneFilter ?? 'all'
+    () => (isFreshSearchOnMount ? 'all' : restoredState?.zoneFilter ?? 'all')
   );
   const [mfgFilter, setMfgFilter] = useState<string>(
-    () => persistedViewState?.mfgFilter ?? 'all'
+    () => (isFreshSearchOnMount ? 'all' : restoredState?.mfgFilter ?? 'all')
   );
   const [productTypeFilter, setProductTypeFilter] = useState<string>(
-    () => persistedViewState?.productTypeFilter ?? 'all'
+    () => (isFreshSearchOnMount ? 'all' : restoredState?.productTypeFilter ?? 'all')
   );
 
   // Direct Physician dropdown + Timeframe sub-filter
   const [selectedPhysician, setSelectedPhysician] = useState<string>(
-    initialPhysician || 'all'
+    isFreshSearchOnMount ? 'all' : initialPhysician || 'all'
   );
   const [physicianTimeframe, setPhysicianTimeframe] = useState<PhysicianTimeframe>(
-    () => persistedViewState?.physicianTimeframe ?? 'all'
+    () => (isFreshSearchOnMount ? 'all' : restoredState?.physicianTimeframe ?? 'all')
   );
   const [customStartDate, setCustomStartDate] = useState<string>(
-    () => persistedViewState?.customStartDate ?? ''
+    () => (isFreshSearchOnMount ? '' : restoredState?.customStartDate ?? '')
   );
   const [customEndDate, setCustomEndDate] = useState<string>(
-    () => persistedViewState?.customEndDate ?? ''
+    () => (isFreshSearchOnMount ? '' : restoredState?.customEndDate ?? '')
   );
 
   // Chained multi-level sort stack
@@ -209,8 +222,31 @@ export const InventoryListView: React.FC<InventoryListViewProps> = ({
     sortChain,
   ]);
 
+  // Reset prior inventory filters whenever a fresh search is submitted from Home or Quick Search
+  useEffect(() => {
+    if (searchSubmissionId > 0 && searchSubmissionId !== lastHandledSearchSubmissionId) {
+      lastHandledSearchSubmissionId = searchSubmissionId;
+      setIncludeArchivedInSearch(Boolean(initialIncludeArchived));
+      setStatusFilter('all');
+      setDeptFilter('All');
+      setZoneFilter('all');
+      setMfgFilter('all');
+      setProductTypeFilter('all');
+      setSelectedPhysician('all');
+      setPhysicianTimeframe('all');
+      setCustomStartDate('');
+      setCustomEndDate('');
+      if (persistedViewState) {
+        persistedViewState.scrollY = 0;
+        persistedViewState.restoreScrollOnMount = false;
+      }
+      window.scrollTo({ top: 0, behavior: 'auto' });
+    }
+  }, [searchSubmissionId, initialIncludeArchived]);
+
   // Restore scroll position when returning from a product card
   useEffect(() => {
+    if (isFreshSearchOnMount) return;
     if (persistedViewState?.restoreScrollOnMount && persistedViewState.scrollY > 0) {
       const targetY = persistedViewState.scrollY;
       persistedViewState.restoreScrollOnMount = false;
@@ -219,7 +255,7 @@ export const InventoryListView: React.FC<InventoryListViewProps> = ({
       }, 40);
       return () => window.clearTimeout(timer);
     }
-  }, []);
+  }, [isFreshSearchOnMount]);
 
   useEffect(() => {
     setSearchTerm(initialQuery);
@@ -632,6 +668,11 @@ export const InventoryListView: React.FC<InventoryListViewProps> = ({
           });
       }
     };
+
+    // Always keep Best Match relevance order from searchSupplies while a search query is active
+    if (hasSearch) {
+      return filtered;
+    }
 
     return [...filtered].sort((a, b) => {
       for (const rule of sortChain) {
@@ -1111,18 +1152,34 @@ export const InventoryListView: React.FC<InventoryListViewProps> = ({
           {/* Add Sort Priority Dropdown */}
           <div className="sm:col-span-3">
             <div className="relative">
-              <ArrowUpDown className="w-3.5 h-3.5 text-[#0078D4] absolute left-2.5 top-2.5 pointer-events-none" />
+              <ArrowUpDown
+                className={`w-3.5 h-3.5 absolute left-2.5 top-2.5 pointer-events-none ${
+                  searchTerm.trim() !== '' ? 'text-gray-400' : 'text-[#0078D4]'
+                }`}
+              />
               <select
                 value=""
+                disabled={searchTerm.trim() !== ''}
                 onChange={(e) => {
                   if (e.target.value) {
                     handleAddSortRule(e.target.value as SortField);
                   }
                 }}
                 aria-label="Add sort priority"
-                className="w-full pl-8 pr-2 py-2 bg-blue-50/70 border border-blue-200/80 rounded-xl text-xs font-bold text-[#0078D4] focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#0078D4]"
+                title={
+                  searchTerm.trim() !== ''
+                    ? 'Best Match sorting is active while searching'
+                    : 'Add a sort priority'
+                }
+                className={`w-full pl-8 pr-2 py-2 border rounded-xl text-xs font-bold focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#0078D4] ${
+                  searchTerm.trim() !== ''
+                    ? 'bg-gray-100 border-gray-200 text-gray-400 cursor-not-allowed'
+                    : 'bg-blue-50/70 border-blue-200/80 text-[#0078D4]'
+                }`}
               >
-                <option value="">+ Add Sort Priority...</option>
+                <option value="">
+                  {searchTerm.trim() !== '' ? 'Best Match Active' : '+ Add Sort Priority...'}
+                </option>
                 {(Object.keys(SORT_FIELD_LABELS) as SortField[]).map((field) => (
                   <option key={field} value={field}>
                     Sort: {SORT_FIELD_LABELS[field]}
@@ -1138,38 +1195,50 @@ export const InventoryListView: React.FC<InventoryListViewProps> = ({
           <span className="text-[10px] font-bold uppercase tracking-wider text-gray-400 mr-0.5">
             Sort Order:
           </span>
-          {sortChain.map((rule, idx) => (
-            <div
-              key={rule.field}
-              className="inline-flex items-center gap-1 pl-2.5 pr-1.5 py-1 rounded-full bg-blue-50 border border-blue-200 text-[#0078D4] font-bold"
-            >
-              <button
-                type="button"
-                onClick={() => handleFlipSortRule(rule.field)}
-                title="Click to flip Ascending / Descending"
-                className="inline-flex items-center gap-1 hover:underline"
+          {searchTerm.trim() !== '' ? (
+            <>
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-blue-50 border border-blue-200 text-[#0078D4] font-bold">
+                <Sparkles className="w-3 h-3" />
+                <span>Best Match (Search Relevance)</span>
+              </span>
+              <span className="text-[11px] text-gray-400 font-medium">
+                Custom sort resumes when search is cleared
+              </span>
+            </>
+          ) : (
+            sortChain.map((rule, idx) => (
+              <div
+                key={rule.field}
+                className="inline-flex items-center gap-1 pl-2.5 pr-1.5 py-1 rounded-full bg-blue-50 border border-blue-200 text-[#0078D4] font-bold"
               >
-                <span className="text-[10px] text-blue-400">{idx + 1}.</span>
-                <span>{SORT_FIELD_LABELS[rule.field]}</span>
-                {rule.dir === 'asc' ? (
-                  <ArrowUp className="w-3 h-3" />
-                ) : (
-                  <ArrowDown className="w-3 h-3" />
-                )}
-              </button>
-              {sortChain.length > 1 && (
                 <button
                   type="button"
-                  onClick={() => handleRemoveSortRule(rule.field)}
-                  title="Remove sort level"
-                  aria-label={`Remove ${SORT_FIELD_LABELS[rule.field]} sort`}
-                  className="p-0.5 rounded-full hover:bg-blue-200/60 text-blue-500 hover:text-red-600"
+                  onClick={() => handleFlipSortRule(rule.field)}
+                  title="Click to flip Ascending / Descending"
+                  className="inline-flex items-center gap-1 hover:underline"
                 >
-                  <X className="w-3 h-3" />
+                  <span className="text-[10px] text-blue-400">{idx + 1}.</span>
+                  <span>{SORT_FIELD_LABELS[rule.field]}</span>
+                  {rule.dir === 'asc' ? (
+                    <ArrowUp className="w-3 h-3" />
+                  ) : (
+                    <ArrowDown className="w-3 h-3" />
+                  )}
                 </button>
-              )}
-            </div>
-          ))}
+                {sortChain.length > 1 && (
+                  <button
+                    type="button"
+                    onClick={() => handleRemoveSortRule(rule.field)}
+                    title="Remove sort level"
+                    aria-label={`Remove ${SORT_FIELD_LABELS[rule.field]} sort`}
+                    className="p-0.5 rounded-full hover:bg-blue-200/60 text-blue-500 hover:text-red-600"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                )}
+              </div>
+            ))
+          )}
         </div>
 
         {/* Physician Timeframe Dropdown + Custom Date Range + Spend Summary */}

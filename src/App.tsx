@@ -52,6 +52,8 @@ function AppContent() {
   const [currentView, setCurrentView] = useState<AppView>('home');
   const [selectedCatalogNo, setSelectedCatalogNo] = useState<string>('');
   const [inventorySearchQuery, setInventorySearchQuery] = useState<string>('');
+  const [inventoryIncludeArchived, setInventoryIncludeArchived] = useState<boolean>(false);
+  const [searchSubmissionId, setSearchSubmissionId] = useState<number>(0);
   const [inventoryPhysicianFilter, setInventoryPhysicianFilter] = useState<string>('');
   const [navHistory, setNavHistory] = useState<NavEntry[]>([]);
   const [assignModalOpen, setAssignModalOpen] = useState(false);
@@ -209,7 +211,9 @@ function AppContent() {
     navigateTo('product', catalogNo);
   };
 
-  const handleSearchToInventory = (query: string) => {
+  const handleSearchToInventory = (query: string, includeArchived: boolean = false) => {
+    setInventoryIncludeArchived(Boolean(includeArchived));
+    setSearchSubmissionId((prev) => prev + 1);
     navigateTo('inventory', '', query, '');
   };
 
@@ -369,6 +373,8 @@ function AppContent() {
             onAssignLocation={handleStartAssignLocation}
             initialFilter={currentView}
             initialQuery={inventorySearchQuery}
+            initialIncludeArchived={inventoryIncludeArchived}
+            searchSubmissionId={searchSubmissionId}
             onQueryChange={setInventorySearchQuery}
             initialPhysician={inventoryPhysicianFilter}
             onPhysicianChange={setInventoryPhysicianFilter}
