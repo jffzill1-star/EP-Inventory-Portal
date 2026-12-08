@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import {
   BarChart3,
   Flame,
@@ -25,12 +25,16 @@ import {
   CheckSquare,
   Square,
   Users,
+  Info,
+  Database,
+  CheckCircle,
 } from 'lucide-react';
 import { useInventory } from '../../context/InventoryContext';
 import {
   computeAnalyticsReports,
   BurnHorizon,
   EnrichedWasteEvent,
+  toShortSupplyName,
 } from '../../utils/analyticsEngine';
 import { CostComparisonReport } from './CostComparisonReport';
 
@@ -52,6 +56,54 @@ type WasteCardFilter =
   | 'opened_not_used';
 type HealthCardFilter = 'all' | 'barcode_gaps';
 
+interface PersistedAnalyticsNav {
+  activeTab: AnalyticsTab;
+  huddleFilter: HuddleCardFilter;
+  burnSubTab: BurnSubTab;
+  revenueSubTab: RevenueSubTab;
+  healthSubTab: HealthSubTab;
+}
+
+interface ReportGuideSpec {
+  title: string;
+  subtitle: string;
+  howToUse: string[];
+  howDerived: string[];
+}
+
+const ANALYTICS_NAV_STORAGE_KEY = 'ep_analytics_view_nav_v1';
+
+function loadPersistedNav(): PersistedAnalyticsNav {
+  try {
+    const raw = sessionStorage.getItem(ANALYTICS_NAV_STORAGE_KEY);
+    if (!raw) {
+      return {
+        activeTab: 'huddle',
+        huddleFilter: 'all',
+        burnSubTab: 'pull',
+        revenueSubTab: 'waste',
+        healthSubTab: 'valuation',
+      };
+    }
+    const parsed = JSON.parse(raw) as Partial<PersistedAnalyticsNav>;
+    return {
+      activeTab: parsed.activeTab || 'huddle',
+      huddleFilter: parsed.huddleFilter || 'all',
+      burnSubTab: parsed.burnSubTab || 'pull',
+      revenueSubTab: parsed.revenueSubTab || 'waste',
+      healthSubTab: parsed.healthSubTab || 'valuation',
+    };
+  } catch {
+    return {
+      activeTab: 'huddle',
+      huddleFilter: 'all',
+      burnSubTab: 'pull',
+      revenueSubTab: 'waste',
+      healthSubTab: 'valuation',
+    };
+  }
+}
+
 function formatCurrency(val: number): string {
   return new Intl.NumberFormat('en-US', {
     style: 'currency',
@@ -68,20 +120,269 @@ function getHeatCellClass(pct: number, used: number, isAdj: boolean): string {
   return 'bg-amber-100 text-amber-900 border-amber-200 font-bold';
 }
 
+function getReportGuide(
+  activeTab: AnalyticsTab,
+  huddleFilter: HuddleCardFilter,
+  burnSubTab: BurnSubTab,
+  revenueSubTab: RevenueSubTab,
+  healthSubTab: HealthSubTab
+): ReportGuideSpec {
+  if (activeTab === 'huddle') {
+    if (huddleFilter === 'forecast') {
+      return {
+        title: 'MD Lab Forecast — Guide & Data Logic',
+        subtitle: 'Predicts physician-specific supply demand by day of the week.',
+        howToUse: [
+          'Check Today’s forecasted physicians before first cases start and verify their staple supplies are physically stocked.',
+          'Red supply chips indicate low stock on that physician’s frequently pulled items—tap any chip to inspect locations or substitutes.',
+          'Use Upcoming Days Forecast to spot heavy physician days ahead of time.',
+        ],
+        howDerived: [
+          'Groups historical QSight Transaction Detail patient procedure clusters by Lead Physician and day of week (Monday–Sunday).',
+          'Ranks each physician’s top 6 most frequently used billable supplies across those historical sessions.',
+          'Flags a chip red if a high-cost item ($100+) is low/critical vs. par, or if a standard item (<$100) is at 50% or less of Par Level (trunk stock excluded).',
+        ],
+      };
+    }
+    if (huddleFilter === 'expiring30d') {
+      return {
+        title: '30-Day Priority Pulls — Guide & Data Logic',
+        subtitle: 'Immediate FIFO rotation and shelf-removal list for morning huddle.',
+        howToUse: [
+          'Announce listed lots at shift huddle so staff pull soonest-expiring units first (FEFO) or remove expired stock immediately.',
+          'Tap any row to open the item card and verify secondary storage spots.',
+        ],
+        howDerived: [
+          'Scans active lot records from uploaded QSight Lot/Expiration exports where quantity > 0.',
+          'Filters to lots with expiration dates on or before Today + 30 days (including already expired lots) and sorts by fewest days remaining.',
+        ],
+      };
+    }
+    if (huddleFilter === 'critical') {
+      return {
+        title: 'Huddle Critical Items — Guide & Data Logic',
+        subtitle: 'High-risk supplies facing near-term stockout or steep par deficits.',
+        howToUse: [
+          'Review these top-priority items first during huddle; if On Hand is tight, verify approved substitutes or alert the Coordinator.',
+          'Use the runway badge (days left) and paired-item list to see what else in a case could be impacted.',
+        ],
+        howDerived: [
+          'Calculates Daily Burn = Total Effective Burn (Used + Attempted Waste) ÷ Active Transaction Days, and Runway = On Hand ÷ Daily Burn.',
+          'High-cost items ($100+) qualify when high-burn, paired in cases, physician-linked, AND at <= 5 days runway, <= 50% par, or <= 1 On Hand.',
+          'Standard items (<$100) qualify when <= 50% of Par Level or <= 3 days runway. Non-billable and rep-supplied trunk stock are excluded.',
+        ],
+      };
+    }
+    if (huddleFilter === 'watchlist') {
+      return {
+        title: 'High-Low Watchlist — Guide & Data Logic',
+        subtitle: 'Separates fast-moving stockout exposure from slow-moving expiration risk.',
+        howToUse: [
+          'High Usage tab: Watch for "Unprotected (0 On Order)" badges on fast movers so replenishment is triggered before hitting zero.',
+          'Low Usage tab: Check slow-moving items sitting on shelves with upcoming expirations or 60+ days since last use.',
+        ],
+        howDerived: [
+          'High Usage filters fast movers (>= 5 total units or >= 0.35/day burn) whose runway is <= 7 days, On Hand <= Par, or 0 On Order (trunk stock excluded).',
+          'Low Usage filters slower movers with On Hand > 0 that either expire within the active pull horizon or have not been used in 60+ days.',
+        ],
+      };
+    }
+    return {
+      title: 'Morning Huddle Report — Guide & Data Logic',
+      subtitle: '2-minute shift briefing combining MD forecasts, 30d pulls, and low-runway alerts.',
+      howToUse: [
+        'Tap any of the 4 top KPI tiles to isolate a single huddle section, or scroll top-to-bottom for the full briefing.',
+        'Tap any supply chip or row to jump straight to its storage location, lot dates, and substitutes.',
+      ],
+      howDerived: [
+        'Synthesizes QSight Main Inventory (On Hand, Par, On Order), Lot/Expiration dates, and Transaction Detail procedure usage.',
+        'Automatically excludes archived items, virtual non-billable SKUs, and rep-supplied trunk stock from stockout-predictor alerts.',
+      ],
+    };
+  }
+
+  if (activeTab === 'burn') {
+    if (burnSubTab === 'heatmap') {
+      return {
+        title: 'Consumption Heat Map & Burn Trends — Guide & Data Logic',
+        subtitle: 'Visualizes daily and rolling clinical usage separate from restocks.',
+        howToUse: [
+          'Use 3–5d mode to spot sudden procedure spikes; darker orange/red cells show days where usage consumed 30%–60%+ of Par.',
+          'Switch to 30d / 60d / 90d modes to spot whether an item’s consumption pace is Accelerating, Steady, or Slowing.',
+        ],
+        howDerived: [
+          'Effective Daily Burn counts patient procedure usage plus opened-attempted waste; restocks and inter-dept transfers are isolated as "+Adj".',
+          'Trend direction compares the most recent 3 transaction days against the prior 3 days (flagging >25% shifts).',
+        ],
+      };
+    }
+    if (burnSubTab === 'backorders') {
+      return {
+        title: 'Stale Orders / Backorder Radar — Guide & Data Logic',
+        subtitle: 'Detects open On-Order quantities that have not been received across multiple snapshots.',
+        howToUse: [
+          'Follow up with purchasing or vendor reps on stalled lines, and verify substitute availability if On Hand is low.',
+        ],
+        howDerived: [
+          'Compares the last 3 uploaded QSight Main Inventory snapshots and flags active non-trunk items where Qty On Order remained > 0 across all 3 snapshots.',
+        ],
+      };
+    }
+    if (burnSubTab === 'par') {
+      return {
+        title: 'Par Drift & Recommended Par — Guide & Data Logic',
+        subtitle: 'Identifies supplies whose Par Level no longer matches real clinical consumption.',
+        howToUse: [
+          'Under-Par (+delta): Consider raising Par Level to prevent recurring stockouts.',
+          'Over-Par (-delta): Consider lowering Par Level to free shelf space and reduce expiration waste.',
+        ],
+        howDerived: [
+          'Uses QSight Usage Pacing Recommended Par (or estimates a 14-day buffer: Daily Burn × 14) and flags items where the difference is >= 2 units and >= 35% of current Par.',
+        ],
+      };
+    }
+    return {
+      title: '1-Click Expiration Pull / Sweep Sheet — Guide & Data Logic',
+      subtitle: 'Room-by-room expiration sweep list with checklist tracking and CSV export.',
+      howToUse: [
+        'Choose 30d, 60d, or 90d horizon at the top right, walk each Zone › Cart/Cabinet group, and check off lots as you pull them.',
+        'Click Export Pull CSV to download a printable or shareable sweep sheet with current Pulled/Pending status.',
+      ],
+      howDerived: [
+        'Joins active QSight Lot/Expiration rows (qty > 0) with each item’s primary mapped storage Zone and Asset.',
+        'Calculates Days Remaining from today’s date and multiplies lot quantity by Unit Cost for at-risk dollar valuation.',
+      ],
+    };
+  }
+
+  if (activeTab === 'revenue') {
+    if (revenueSubTab === 'cost_compare') {
+      return {
+        title: 'Cost Compare Report — Guide & Data Logic',
+        subtitle: 'Compares unit costs across comparable supplies and vendors.',
+        howToUse: [
+          'Review high-variance items to identify lower-cost clinical equivalents or contract discrepancies.',
+        ],
+        howDerived: [
+          'Evaluates recorded Unit Cost from Main Inventory, Lot summaries, and Usage Pacing records across active catalog items.',
+        ],
+      };
+    }
+    if (revenueSubTab === 'rg') {
+      return {
+        title: 'Revenue Guardian (RG) Pre-Audit — Guide & Data Logic',
+        subtitle: 'Catches missing or mismatched Watchman PPPR bundle charges before billing audit.',
+        howToUse: [
+          'Review any flagged date and physician in QSight/Revenue Guardian to confirm the PPPR per-procedure bundle was scanned alongside the device.',
+        ],
+        howDerived: [
+          'Scans each daily physician procedure cluster in Transaction Detail and compares Watchman implant device counts against PERPROC / PPPR bundle counts.',
+        ],
+      };
+    }
+    if (revenueSubTab === 'instant_add') {
+      return {
+        title: 'Stocked Instant-Add Exceptions — Guide & Data Logic',
+        subtitle: 'Flags stocked items added on the fly during cases instead of pulled from regular inventory.',
+        howToUse: [
+          'If an item is rep-supplied or consignment trunk stock, tap the "Trunk Stock" button on the row to tag it and suppress future false alerts.',
+        ],
+        howDerived: [
+          'Extracts Instant-Add transactions from QSight Transaction Detail for non-virtual items that are not yet tagged as Trunk Stock.',
+        ],
+      };
+    }
+    if (revenueSubTab === 'ghost_lots') {
+      return {
+        title: 'Ghost Lots & Sync Hygiene — Guide & Data Logic',
+        subtitle: 'Finds mismatches between Main Inventory On-Hand counts and Lot/Expiration files.',
+        howToUse: [
+          'Inspect flagged items to reconcile expired lots still sitting on file, missing lot dates, or On-Hand vs. lot count gaps of 3+ units.',
+        ],
+        howDerived: [
+          'Cross-checks Main Inventory quantityOnHand against Lot Summary totalLotQty and expiredQty (automatically skipping virtual PERPROC SKUs).',
+        ],
+      };
+    }
+    if (revenueSubTab === 'loaners') {
+      return {
+        title: 'Unreturned Loaners & Transfers — Guide & Data Logic',
+        subtitle: 'Tracks inter-department or rep loaner units that have not yet been returned.',
+        howToUse: [
+          'Verify whether loaned-out units have been returned to stock or billed to the receiving department.',
+        ],
+        howDerived: [
+          'Nets Loaned Out minus Loaned Returned quantities across all uploaded Transaction Detail rollups per catalog number.',
+        ],
+      };
+    }
+    return {
+      title: 'Clinical Waste Events — Guide & Data Logic',
+      subtitle: 'Quantifies financial loss from damaged, attempted, and opened-not-used supplies.',
+      howToUse: [
+        'Tap any of the 3 top waste category cards to filter events, then tap an event row to see all other items used on that same case/day.',
+      ],
+      howDerived: [
+        'Categorizes QSight waste transactions into Discarded - Damaged, Opened - Attempted to Use, and Opened - Not Used, multiplying quantity by Unit Cost.',
+        'Correlates same-day physician procedure clusters to show accompanying case supplies.',
+      ],
+    };
+  }
+
+  if (healthSubTab === 'hygiene') {
+    return {
+      title: 'Data Hygiene & Barcode Readiness — Guide & Data Logic',
+      subtitle: 'Identifies missing bin locations, missing GTIN/CDM codes, and overcrowded spots.',
+      howToUse: [
+        'Switch between Data Hygiene Queue and RG/Vital Barcode Gaps, then tap any item to assign its storage spot or scan/link its UDI GTIN.',
+      ],
+      howDerived: [
+        'Checks active supplies for: (1) zero active locations (excluding Trunk Stock and virtual No-Location SKUs), (2) missing UDI/GTIN Product ID, or (3) 4+ SKUs sharing the exact same spot.',
+        'Barcode Gaps specifically isolates Case-Stopper and RG-Critical items missing a GTIN or Epic CDM code.',
+      ],
+    };
+  }
+  if (healthSubTab === 'ep_hub') {
+    return {
+      title: 'EP Hub Preference Card Bridge — Guide & Data Logic',
+      subtitle: 'Cross-references physical inventory against physician preference cards.',
+      howToUse: [
+        'Review orphaned stocked SKUs that are sitting on shelves without active physician preference card demand.',
+      ],
+      howDerived: [
+        'Compares active supplies with On Hand > 0 against catalog numbers and approved substitutes referenced in synced EP Hub metadata.',
+      ],
+    };
+  }
+  return {
+    title: 'Inventory Valuation — Guide & Data Logic',
+    subtitle: 'Total on-hand capital value broken down by clinical storage zone.',
+    howToUse: [
+      'Use zone totals to see where high-dollar inventory is concentrated across Sterile Core, Cath Lab, and IR rooms.',
+    ],
+    howDerived: [
+      'Sums (Quantity On Hand × Unit Cost) for all active non-archived supplies matching the top filter, grouped by each item’s primary mapped Area.',
+    ],
+  };
+}
+
 export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
   onOpenProduct,
   onOpenAdmin,
 }) => {
   const { supplies, locations, analyticsState, activeRole, updateSupply } = useInventory();
-  const [activeTab, setActiveTab] = useState<AnalyticsTab>('huddle');
+  const initialNav = useMemo(() => loadPersistedNav(), []);
+
+  const [activeTab, setActiveTab] = useState<AnalyticsTab>(initialNav.activeTab);
   const [globalFilter, setGlobalFilter] = useState<GlobalFilter>('all');
 
-  const [huddleFilter, setHuddleFilter] = useState<HuddleCardFilter>('all');
+  const [huddleFilter, setHuddleFilter] = useState<HuddleCardFilter>(initialNav.huddleFilter);
   const [watchlistTier, setWatchlistTier] = useState<'high' | 'low'>('high');
-  const [burnSubTab, setBurnSubTab] = useState<BurnSubTab>('pull');
+  const [burnSubTab, setBurnSubTab] = useState<BurnSubTab>(initialNav.burnSubTab);
   const [burnHorizon, setBurnHorizon] = useState<BurnHorizon>('5d');
-  const [revenueSubTab, setRevenueSubTab] = useState<RevenueSubTab>('waste');
-  const [healthSubTab, setHealthSubTab] = useState<HealthSubTab>('valuation');
+  const [revenueSubTab, setRevenueSubTab] = useState<RevenueSubTab>(initialNav.revenueSubTab);
+  const [healthSubTab, setHealthSubTab] = useState<HealthSubTab>(initialNav.healthSubTab);
+  const [keyOpen, setKeyOpen] = useState(false);
 
   const [wasteFilter, setWasteFilter] = useState<WasteCardFilter>('all');
   const [selectedWasteEvent, setSelectedWasteEvent] = useState<EnrichedWasteEvent | null>(null);
@@ -93,6 +394,36 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
   const canManage =
     activeRole === 'Inventory Coordinator' || activeRole === 'Administrator';
   const isAdmin = activeRole === 'Administrator';
+  const isStaffView = !canManage;
+
+  useEffect(() => {
+    try {
+      const payload: PersistedAnalyticsNav = {
+        activeTab,
+        huddleFilter,
+        burnSubTab,
+        revenueSubTab,
+        healthSubTab,
+      };
+      sessionStorage.setItem(ANALYTICS_NAV_STORAGE_KEY, JSON.stringify(payload));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [activeTab, huddleFilter, burnSubTab, revenueSubTab, healthSubTab]);
+
+  useEffect(() => {
+    if (isStaffView) {
+      if (activeTab !== 'huddle' && activeTab !== 'burn') {
+        setActiveTab('huddle');
+      }
+      if (burnSubTab !== 'pull') {
+        setBurnSubTab('pull');
+      }
+      if (globalFilter !== 'all') {
+        setGlobalFilter('all');
+      }
+    }
+  }, [isStaffView, activeTab, burnSubTab, globalFilter]);
 
   const kpiMetrics = useMemo(() => {
     const activeSupplies = supplies.filter((s) => !s.isArchived);
@@ -125,11 +456,11 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
         supplies,
         locations,
         analyticsState,
-        globalFilter,
+        isStaffView ? 'all' : globalFilter,
         pullHorizonDays,
         burnHorizon
       ),
-    [supplies, locations, analyticsState, globalFilter, pullHorizonDays, burnHorizon]
+    [supplies, locations, analyticsState, isStaffView, globalFilter, pullHorizonDays, burnHorizon]
   );
 
   const hasAnyUploads =
@@ -141,6 +472,11 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
     if (wasteFilter === 'all') return report.wasteEvents;
     return report.wasteEvents.filter((ev) => ev.bucket === wasteFilter);
   }, [wasteFilter, report.wasteEvents]);
+
+  const activeGuide = useMemo(
+    () => getReportGuide(activeTab, huddleFilter, burnSubTab, revenueSubTab, healthSubTab),
+    [activeTab, huddleFilter, burnSubTab, revenueSubTab, healthSubTab]
+  );
 
   const handleMarkAsTrunkStock = (e: React.MouseEvent, catalogNo: string) => {
     e.stopPropagation();
@@ -219,156 +555,256 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
     [report.expiringPullGroups]
   );
 
+  const visibleTabs = isStaffView
+    ? [
+        {
+          id: 'huddle' as AnalyticsTab,
+          label: '1. Huddle Report',
+          icon: ShieldAlert,
+          badge: report.morningHuddleCritical.length + report.huddleExpiring30dPulls.length,
+          badgeTone:
+            report.morningHuddleCritical.length > 0
+              ? 'bg-red-100 text-red-700'
+              : 'bg-emerald-100 text-emerald-700',
+        },
+        {
+          id: 'burn' as AnalyticsTab,
+          label: '2. Expiration Pull',
+          icon: Calendar,
+          badge: totalPullLotRows,
+          badgeTone:
+            totalPullLotRows > 0
+              ? 'bg-amber-100 text-amber-800'
+              : 'bg-blue-100 text-[#0078D4]',
+        },
+      ]
+    : [
+        {
+          id: 'huddle' as AnalyticsTab,
+          label: '1. Huddle',
+          icon: ShieldAlert,
+          badge: report.morningHuddleCritical.length + report.huddleExpiring30dPulls.length,
+          badgeTone:
+            report.morningHuddleCritical.length > 0
+              ? 'bg-red-100 text-red-700'
+              : 'bg-emerald-100 text-emerald-700',
+        },
+        {
+          id: 'burn' as AnalyticsTab,
+          label: '2. Burn & Exp',
+          icon: Flame,
+          badge: totalPullLotRows,
+          badgeTone:
+            totalPullLotRows > 0
+              ? 'bg-amber-100 text-amber-800'
+              : 'bg-blue-100 text-[#0078D4]',
+        },
+        {
+          id: 'revenue' as AnalyticsTab,
+          label: '3. Revenue & Waste',
+          icon: Receipt,
+          badge:
+            report.stockedInstantAdds.length +
+            report.rgBundleMismatches.length +
+            report.ghostLots.length,
+          badgeTone:
+            report.stockedInstantAdds.length + report.rgBundleMismatches.length > 0
+              ? 'bg-amber-100 text-amber-800'
+              : 'bg-emerald-100 text-emerald-700',
+        },
+        {
+          id: 'health' as AnalyticsTab,
+          label: '4. Lab Health',
+          icon: Activity,
+          badge: report.hygieneQueue.length,
+          badgeTone: 'bg-slate-100 text-slate-700',
+        },
+      ];
+
   return (
     <div className="max-w-4xl mx-auto px-4 py-5 space-y-5">
-      <div className="grid grid-cols-3 gap-3">
-        <div className="bg-white rounded-2xl p-3.5 border border-gray-200/80 shadow-xs flex items-center gap-3">
-          <div className="w-10 h-10 rounded-xl bg-blue-50 text-[#0078D4] flex items-center justify-center shrink-0">
-            <Boxes className="w-5 h-5" />
-          </div>
-          <div className="min-w-0">
-            <div className="text-lg font-bold text-gray-900 leading-none">
-              {kpiMetrics.totalSupplies}
+      {!isStaffView && (
+        <div className="grid grid-cols-3 gap-3">
+          <div className="bg-white rounded-2xl p-3.5 border border-gray-200/80 shadow-xs flex items-center gap-3">
+            <div className="w-10 h-10 rounded-xl bg-blue-50 text-[#0078D4] flex items-center justify-center shrink-0">
+              <Boxes className="w-5 h-5" />
             </div>
-            <div className="text-[11px] font-medium text-gray-500 mt-0.5 truncate">
-              Total SKUs
+            <div className="min-w-0">
+              <div className="text-lg font-bold text-gray-900 leading-none">
+                {kpiMetrics.totalSupplies}
+              </div>
+              <div className="text-[11px] font-medium text-gray-500 mt-0.5 truncate">
+                Total SKUs
+              </div>
             </div>
           </div>
-        </div>
 
-        <div className="bg-white rounded-2xl p-3.5 border border-gray-200/80 shadow-xs flex items-center gap-3">
-          <div className="w-10 h-10 rounded-xl bg-emerald-50 text-emerald-600 flex items-center justify-center shrink-0">
-            <CheckCircle2 className="w-5 h-5" />
-          </div>
-          <div className="min-w-0">
-            <div className="text-lg font-bold text-gray-900 leading-none">
-              {kpiMetrics.locationPercentage}%
+          <div className="bg-white rounded-2xl p-3.5 border border-gray-200/80 shadow-xs flex items-center gap-3">
+            <div className="w-10 h-10 rounded-xl bg-emerald-50 text-emerald-600 flex items-center justify-center shrink-0">
+              <CheckCircle2 className="w-5 h-5" />
             </div>
-            <div className="text-[11px] font-medium text-gray-500 mt-0.5 truncate">
-              Storage Mapped
+            <div className="min-w-0">
+              <div className="text-lg font-bold text-gray-900 leading-none">
+                {kpiMetrics.locationPercentage}%
+              </div>
+              <div className="text-[11px] font-medium text-gray-500 mt-0.5 truncate">
+                Storage Mapped
+              </div>
             </div>
           </div>
-        </div>
 
-        <button
-          type="button"
-          onClick={() => {
-            setActiveTab('health');
-            setHealthSubTab('hygiene');
-            setHealthFilter('all');
-          }}
-          className="bg-white rounded-2xl p-3.5 border border-amber-200/80 shadow-xs flex items-center gap-3 text-left hover:bg-amber-50/40 transition group"
-        >
-          <div className="w-10 h-10 rounded-xl bg-amber-50 text-amber-600 flex items-center justify-center shrink-0 group-hover:scale-105 transition">
-            <AlertCircle className="w-5 h-5" />
-          </div>
-          <div className="min-w-0">
-            <div className="text-lg font-bold text-amber-700 leading-none">
-              {kpiMetrics.unlocatedCount}
+          <button
+            type="button"
+            onClick={() => {
+              setActiveTab('health');
+              setHealthSubTab('hygiene');
+              setHealthFilter('all');
+            }}
+            className="bg-white rounded-2xl p-3.5 border border-amber-200/80 shadow-xs flex items-center gap-3 text-left hover:bg-amber-50/40 transition group"
+          >
+            <div className="w-10 h-10 rounded-xl bg-amber-50 text-amber-600 flex items-center justify-center shrink-0 group-hover:scale-105 transition">
+              <AlertCircle className="w-5 h-5" />
             </div>
-            <div className="text-[11px] font-medium text-gray-500 mt-0.5 truncate">
-              Needs Location
+            <div className="min-w-0">
+              <div className="text-lg font-bold text-amber-700 leading-none">
+                {kpiMetrics.unlocatedCount}
+              </div>
+              <div className="text-[11px] font-medium text-gray-500 mt-0.5 truncate">
+                Needs Location
+              </div>
             </div>
-          </div>
-        </button>
-      </div>
+          </button>
+        </div>
+      )}
 
       <div className="bg-white rounded-2xl p-4 sm:p-5 border border-gray-200/80 shadow-xs space-y-3.5">
         <div className="flex items-start justify-between gap-3 flex-wrap">
           <div>
             <h1 className="text-lg font-bold text-gray-900 flex items-center gap-2">
               <BarChart3 className="w-5 h-5 text-[#0078D4]" />
-              Clinical Inventory Analytics
+              {isStaffView ? 'Huddle & Expiration Reports' : 'Clinical Inventory Analytics'}
             </h1>
             <p className="text-xs text-gray-500">
-              Select a bucket and sub-report pill below to jump directly to the data you need
+              {isStaffView
+                ? 'Review daily shift huddle priorities and upcoming shelf expiration pulls'
+                : 'Select a bucket and sub-report pill below to jump directly to the data you need'}
             </p>
           </div>
 
-          {isAdmin && (
+          <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={onOpenAdmin}
-              className="px-3 py-1.5 rounded-xl bg-blue-50 hover:bg-blue-100 text-[#0078D4] border border-blue-200 text-xs font-bold transition"
-            >
-              + Upload QSight Files
-            </button>
-          )}
-        </div>
-
-        <div className="flex items-center gap-2 flex-wrap pt-1">
-          {(
-            [
-              { id: 'all', label: 'All Items' },
-              { id: 'case_stoppers', label: 'Case-Stoppers Only' },
-              { id: 'rg_critical', label: 'RG-Critical Only' },
-            ] as const
-          ).map((f) => (
-            <button
-              key={f.id}
-              type="button"
-              onClick={() => setGlobalFilter(f.id)}
-              className={`px-3 py-1.5 rounded-xl text-xs font-bold transition ${
-                globalFilter === f.id
-                  ? 'bg-slate-900 text-white shadow-xs'
-                  : 'bg-gray-100 hover:bg-gray-200 text-gray-700'
+              onClick={() => setKeyOpen((prev) => !prev)}
+              aria-expanded={keyOpen}
+              className={`px-3 py-1.5 rounded-xl border text-xs font-bold flex items-center gap-1.5 transition ${
+                keyOpen
+                  ? 'bg-[#0078D4] text-white border-[#0078D4] shadow-2xs'
+                  : 'bg-blue-50/70 hover:bg-blue-100/80 text-[#0078D4] border-blue-200'
               }`}
             >
-              {f.label}
+              <Info className="w-3.5 h-3.5" />
+              <span>Report Key &amp; Logic</span>
             </button>
-          ))}
+
+            {isAdmin && (
+              <button
+                type="button"
+                onClick={onOpenAdmin}
+                className="px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-200 text-xs font-bold transition"
+              >
+                + Upload QSight Files
+              </button>
+            )}
+          </div>
         </div>
 
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1">
-          {[
-            {
-              id: 'huddle' as AnalyticsTab,
-              label: '1. Huddle',
-              icon: ShieldAlert,
-              badge: report.morningHuddleCritical.length + report.huddleExpiring30dPulls.length,
-              badgeTone:
-                report.morningHuddleCritical.length > 0
-                  ? 'bg-red-100 text-red-700'
-                  : 'bg-emerald-100 text-emerald-700',
-            },
-            {
-              id: 'burn' as AnalyticsTab,
-              label: '2. Burn & Exp',
-              icon: Flame,
-              badge: totalPullLotRows,
-              badgeTone:
-                totalPullLotRows > 0
-                  ? 'bg-amber-100 text-amber-800'
-                  : 'bg-blue-100 text-[#0078D4]',
-            },
-            {
-              id: 'revenue' as AnalyticsTab,
-              label: '3. Revenue & Waste',
-              icon: Receipt,
-              badge:
-                report.stockedInstantAdds.length +
-                report.rgBundleMismatches.length +
-                report.ghostLots.length,
-              badgeTone:
-                report.stockedInstantAdds.length + report.rgBundleMismatches.length > 0
-                  ? 'bg-amber-100 text-amber-800'
-                  : 'bg-emerald-100 text-emerald-700',
-            },
-            {
-              id: 'health' as AnalyticsTab,
-              label: '4. Lab Health',
-              icon: Activity,
-              badge: report.hygieneQueue.length,
-              badgeTone: 'bg-slate-100 text-slate-700',
-            },
-          ].map((tab) => {
+        {keyOpen && (
+          <div className="p-4 rounded-2xl bg-slate-50 border border-blue-200/90 text-xs space-y-3 animate-in fade-in duration-150">
+            <div className="flex items-start justify-between gap-2 pb-2 border-b border-gray-200/80">
+              <div>
+                <span className="font-extrabold text-gray-900 flex items-center gap-1.5 text-sm">
+                  <Info className="w-4 h-4 text-[#0078D4] shrink-0" />
+                  <span>{activeGuide.title}</span>
+                </span>
+                <p className="text-gray-600 mt-0.5">{activeGuide.subtitle}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setKeyOpen(false)}
+                aria-label="Close report key"
+                className="p-1 rounded-lg text-gray-400 hover:text-gray-700 hover:bg-gray-200/60 transition"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              <div className="p-3 rounded-xl bg-white border border-gray-200/80 space-y-1.5">
+                <div className="font-extrabold text-[11px] uppercase tracking-wider text-emerald-700 flex items-center gap-1.5">
+                  <CheckCircle className="w-3.5 h-3.5" />
+                  <span>How to Use This Report</span>
+                </div>
+                <ul className="space-y-1.5 text-gray-700 list-disc pl-4 leading-relaxed">
+                  {activeGuide.howToUse.map((pt, idx) => (
+                    <li key={idx}>{pt}</li>
+                  ))}
+                </ul>
+              </div>
+
+              <div className="p-3 rounded-xl bg-white border border-gray-200/80 space-y-1.5">
+                <div className="font-extrabold text-[11px] uppercase tracking-wider text-[#0078D4] flex items-center gap-1.5">
+                  <Database className="w-3.5 h-3.5" />
+                  <span>How Data Is Derived</span>
+                </div>
+                <ul className="space-y-1.5 text-gray-700 list-disc pl-4 leading-relaxed">
+                  {activeGuide.howDerived.map((pt, idx) => (
+                    <li key={idx}>{pt}</li>
+                  ))}
+                </ul>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {!isStaffView && (
+          <div className="flex items-center gap-2 flex-wrap pt-1">
+            {(
+              [
+                { id: 'all', label: 'All Items' },
+                { id: 'case_stoppers', label: 'Case-Stoppers Only' },
+                { id: 'rg_critical', label: 'RG-Critical Only' },
+              ] as const
+            ).map((f) => (
+              <button
+                key={f.id}
+                type="button"
+                onClick={() => setGlobalFilter(f.id)}
+                className={`px-3 py-1.5 rounded-xl text-xs font-bold transition ${
+                  globalFilter === f.id
+                    ? 'bg-slate-900 text-white shadow-xs'
+                    : 'bg-gray-100 hover:bg-gray-200 text-gray-700'
+                }`}
+              >
+                {f.label}
+              </button>
+            ))}
+          </div>
+        )}
+
+        <div className={`grid gap-2 pt-1 ${isStaffView ? 'grid-cols-2' : 'grid-cols-2 sm:grid-cols-4'}`}>
+          {visibleTabs.map((tab) => {
             const Icon = tab.icon;
             const active = activeTab === tab.id;
             return (
               <button
                 key={tab.id}
                 type="button"
-                onClick={() => setActiveTab(tab.id)}
+                onClick={() => {
+                  setActiveTab(tab.id);
+                  if (isStaffView && tab.id === 'burn') {
+                    setBurnSubTab('pull');
+                  }
+                }}
                 className={`p-2.5 rounded-xl border text-left transition flex items-center justify-between gap-2 ${
                   active
                     ? 'bg-[#0078D4] text-white border-[#0078D4] shadow-sm'
@@ -395,9 +831,15 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
       {!hasAnyUploads && (
         <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-950 flex items-center justify-between gap-3 flex-wrap">
           <div>
-            <p className="font-extrabold">Upload QSight Exports to Unlock Predictive Burn &amp; Audits</p>
+            <p className="font-extrabold">
+              {isStaffView
+                ? 'No Recent QSight Snapshot Uploaded Yet'
+                : 'Upload QSight Exports to Unlock Predictive Burn & Audits'}
+            </p>
             <p className="text-amber-800 mt-0.5">
-              Drop your Main Inventory, Lot/Expiration, Transaction Detail, or Usage Pacing CSVs into the Smart Dropzone in Administration.
+              {isStaffView
+                ? 'Huddle and expiration pull lists will populate automatically after a Coordinator or Admin uploads the latest QSight files.'
+                : 'Drop your Main Inventory, Lot/Expiration, Transaction Detail, or Usage Pacing CSVs into the Smart Dropzone in Administration.'}
             </p>
           </div>
           {isAdmin && (
@@ -432,7 +874,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
               <div className="text-2xl font-black text-red-700 mt-0.5">
                 {report.morningHuddleCritical.length}
               </div>
-              <div className="text-[11px] text-gray-500">High use + paired + MD</div>
+              <div className="text-[11px] text-gray-500">Tight runway / low par</div>
             </button>
 
             <button
@@ -507,7 +949,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                   <span>Physician Lab Day Huddle &amp; Weekly Forecast</span>
                 </h2>
                 <span className="text-[11px] font-semibold text-gray-500">
-                  Predicted from historical day-of-week usage
+                  Tap any supply chip to open details
                 </span>
               </div>
 
@@ -533,14 +975,15 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                             key={item.catalogNo}
                             type="button"
                             onClick={() => onOpenProduct(item.catalogNo)}
-                            className={`px-2 py-1 rounded-lg border text-[11px] font-semibold transition ${
+                            title={`${item.description} (${item.catalogNo})`}
+                            className={`px-2.5 py-1 rounded-lg border text-[11px] font-semibold transition flex items-center gap-1 ${
                               item.isLow
                                 ? 'bg-red-50 border-red-200 text-red-800 hover:bg-red-100'
                                 : 'bg-gray-50 border-gray-200 text-gray-800 hover:bg-blue-50'
                             }`}
                           >
-                            <span className="font-mono font-bold">{item.catalogNo}</span> • OH:{' '}
-                            {item.onHand}
+                            <span className="font-bold">{item.shortName}</span>
+                            <span className="opacity-75">• OH: {item.onHand}</span>
                           </button>
                         ))}
                       </div>
@@ -562,16 +1005,29 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                     {report.upcomingPhysicianForecasts.map((dayFc) => (
                       <div
                         key={dayFc.dayName}
-                        className="p-3 rounded-xl bg-slate-50 border border-gray-200/80 space-y-1.5 text-xs"
+                        className="p-3 rounded-xl bg-slate-50 border border-gray-200/80 space-y-2 text-xs"
                       >
                         <div className="font-extrabold text-gray-900">{dayFc.dayName}</div>
                         {dayFc.physicians.slice(0, 3).map((doc) => (
-                          <div key={doc.name} className="text-[11px] text-gray-700">
-                            <strong>{doc.name}:</strong>{' '}
-                            {doc.topSupplies
-                              .slice(0, 3)
-                              .map((s) => `${s.catalogNo} (OH:${s.onHand})`)
-                              .join(', ')}
+                          <div key={doc.name} className="space-y-1">
+                            <div className="text-[11px] font-bold text-gray-800">{doc.name}</div>
+                            <div className="flex items-center gap-1 flex-wrap">
+                              {doc.topSupplies.slice(0, 3).map((s) => (
+                                <button
+                                  key={s.catalogNo}
+                                  type="button"
+                                  onClick={() => onOpenProduct(s.catalogNo)}
+                                  title={`${s.description} (${s.catalogNo})`}
+                                  className={`px-2 py-0.5 rounded border text-[10px] font-semibold transition ${
+                                    s.isLow
+                                      ? 'bg-red-50 border-red-200 text-red-800 hover:bg-red-100'
+                                      : 'bg-white border-gray-200 text-gray-700 hover:bg-blue-50'
+                                  }`}
+                                >
+                                  {s.shortName} (OH:{s.onHand})
+                                </button>
+                              ))}
+                            </div>
                           </div>
                         ))}
                       </div>
@@ -612,7 +1068,10 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                     >
                       <div className="min-w-0">
                         <div className="flex items-center gap-1.5 flex-wrap">
-                          <span className="font-mono font-bold text-[#0078D4]">
+                          <span className="font-bold text-gray-900">
+                            {toShortSupplyName(item.description, item.catalogNo)}
+                          </span>
+                          <span className="font-mono text-[10px] font-bold text-[#0078D4]">
                             {item.catalogNo}
                           </span>
                           <span className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-gray-100 text-gray-700">
@@ -620,9 +1079,6 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                           </span>
                           <span className="text-[11px] text-gray-500">{item.fullAddress}</span>
                         </div>
-                        <p className="font-semibold text-gray-900 truncate mt-0.5">
-                          {item.description}
-                        </p>
                       </div>
                       <span
                         className={`shrink-0 px-2 py-0.5 rounded-full text-[11px] font-extrabold ${
@@ -645,14 +1101,14 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
               <h2 className="text-sm font-bold text-gray-900 flex items-center gap-2">
                 <ShieldAlert className="w-4 h-4 text-red-600" />
                 <span>
-                  Huddle Critical Items — High Usage, Paired &amp; Physician-Linked (
+                  Huddle Critical Items — Tight Runway &amp; Low Par (
                   {report.morningHuddleCritical.length})
                 </span>
               </h2>
               {report.morningHuddleCritical.length === 0 ? (
                 <div className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 text-xs font-bold text-emerald-800 flex items-center gap-2">
                   <CheckCircle2 className="w-4 h-4 text-emerald-600" />
-                  <span>No active items currently meet all Huddle Critical thresholds.</span>
+                  <span>No active items currently meet Huddle Critical shortage thresholds.</span>
                 </div>
               ) : (
                 <div className="divide-y divide-gray-100">
@@ -664,9 +1120,17 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                     >
                       <div className="min-w-0">
                         <div className="flex items-center gap-1.5 flex-wrap">
-                          <span className="font-mono font-bold text-[#0078D4]">
+                          <span className="font-extrabold text-gray-900">
+                            {toShortSupplyName(item.supply.description, item.supply.catalogNo)}
+                          </span>
+                          <span className="font-mono text-[11px] font-bold text-[#0078D4]">
                             {item.supply.catalogNo}
                           </span>
+                          {item.daysOfSupply !== undefined && (
+                            <span className="text-[10px] font-extrabold px-2 py-0.5 rounded-full bg-red-100 text-red-800">
+                              {item.daysOfSupply}d runway
+                            </span>
+                          )}
                           {item.linkedPhysicians.map((doc) => (
                             <span
                               key={doc}
@@ -676,13 +1140,17 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                             </span>
                           ))}
                         </div>
-                        <p className="font-bold text-gray-900 truncate mt-1">
-                          {item.supply.description}
-                        </p>
                         <p className="text-[11px] text-gray-500 mt-0.5">
-                          On Hand: <strong>{item.supply.quantityOnHand}</strong> • Burn:{' '}
-                          <strong>{item.avgDailyBurn}/d</strong> • Paired with:{' '}
-                          <span className="font-mono">{item.coUsedWith.join(', ')}</span>
+                          On Hand: <strong>{item.supply.quantityOnHand}</strong> • Par:{' '}
+                          <strong>{item.supply.parLevel ?? '—'}</strong> • Burn:{' '}
+                          <strong>{item.avgDailyBurn}/d</strong>
+                          {item.coUsedWith.length > 0 && (
+                            <>
+                              {' '}
+                              • Paired with:{' '}
+                              <span className="font-mono">{item.coUsedWith.join(', ')}</span>
+                            </>
+                          )}
                         </p>
                       </div>
                       <ArrowRight className="w-4 h-4 text-gray-300 shrink-0" />
@@ -729,7 +1197,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
               {(watchlistTier === 'high' ? report.highUsageWatch : report.lowUsageWatch)
                 .length === 0 ? (
                 <p className="text-xs text-gray-500 italic">
-                  No active items with recorded usage in this tier.
+                  No items currently flagged in this watchlist tier.
                 </p>
               ) : (
                 <div className="divide-y divide-gray-100 max-h-72 overflow-y-auto text-xs">
@@ -743,7 +1211,10 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                       >
                         <div className="min-w-0">
                           <div className="flex items-center gap-1.5 flex-wrap">
-                            <span className="font-mono font-bold text-[#0078D4]">
+                            <span className="font-bold text-gray-900">
+                              {toShortSupplyName(w.supply.description, w.supply.catalogNo)}
+                            </span>
+                            <span className="font-mono text-[11px] font-bold text-[#0078D4]">
                               {w.supply.catalogNo}
                             </span>
                             {w.isUnprotected && (
@@ -752,12 +1223,8 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                               </span>
                             )}
                           </div>
-                          <p className="font-semibold text-gray-900 truncate mt-0.5">
-                            {w.supply.description}
-                          </p>
-                          <p className="text-[11px] text-gray-500">
-                            Usage: <strong>{w.totalUsage}</strong> ({w.avgDailyBurn}/d) • OH:{' '}
-                            <strong>{w.supply.quantityOnHand}</strong>
+                          <p className="text-[11px] text-gray-500 mt-0.5">
+                            {w.reason} • OH: <strong>{w.supply.quantityOnHand}</strong>
                           </p>
                         </div>
                         <ArrowRight className="w-4 h-4 text-gray-300 shrink-0" />
@@ -772,31 +1239,33 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
 
       {activeTab === 'burn' && (
         <div className="space-y-4">
-          <div className="flex items-center gap-2 overflow-x-auto pb-1">
-            {(
-              [
-                { id: 'pull', label: `Expiration Pull (${totalPullLotRows})` },
-                { id: 'heatmap', label: `Burn Heat Map (${report.heatMapRows.length})` },
-                { id: 'backorders', label: `Stale Orders (${report.staleBackorders.length})` },
-                { id: 'par', label: `Par Drift (${report.parDriftItems.length})` },
-              ] as { id: BurnSubTab; label: string }[]
-            ).map((sub) => (
-              <button
-                key={sub.id}
-                type="button"
-                onClick={() => setBurnSubTab(sub.id)}
-                className={`px-3.5 py-2 rounded-xl text-xs font-bold transition shrink-0 ${
-                  burnSubTab === sub.id
-                    ? 'bg-slate-900 text-white shadow-xs'
-                    : 'bg-white border border-gray-200 text-gray-700 hover:bg-gray-100'
-                }`}
-              >
-                {sub.label}
-              </button>
-            ))}
-          </div>
+          {!isStaffView && (
+            <div className="flex items-center gap-2 overflow-x-auto pb-1">
+              {(
+                [
+                  { id: 'pull', label: `Expiration Pull (${totalPullLotRows})` },
+                  { id: 'heatmap', label: `Burn Heat Map (${report.heatMapRows.length})` },
+                  { id: 'backorders', label: `Stale Orders (${report.staleBackorders.length})` },
+                  { id: 'par', label: `Par Drift (${report.parDriftItems.length})` },
+                ] as { id: BurnSubTab; label: string }[]
+              ).map((sub) => (
+                <button
+                  key={sub.id}
+                  type="button"
+                  onClick={() => setBurnSubTab(sub.id)}
+                  className={`px-3.5 py-2 rounded-xl text-xs font-bold transition shrink-0 ${
+                    burnSubTab === sub.id
+                      ? 'bg-slate-900 text-white shadow-xs'
+                      : 'bg-white border border-gray-200 text-gray-700 hover:bg-gray-100'
+                  }`}
+                >
+                  {sub.label}
+                </button>
+              ))}
+            </div>
+          )}
 
-          {burnSubTab === 'pull' && (
+          {(isStaffView || burnSubTab === 'pull') && (
             <div className="bg-white rounded-2xl p-4 sm:p-5 border border-amber-300/90 shadow-xs space-y-3.5">
               <div className="flex items-start justify-between gap-3 flex-wrap">
                 <div>
@@ -950,7 +1419,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
             </div>
           )}
 
-          {burnSubTab === 'heatmap' && (
+          {!isStaffView && burnSubTab === 'heatmap' && (
             <div className="bg-white rounded-2xl p-4 sm:p-5 border border-gray-200/80 shadow-xs space-y-3">
               <div className="flex items-center justify-between flex-wrap gap-2">
                 <div>
@@ -1104,7 +1573,8 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
             </div>
           )}
 
-          {burnSubTab === 'backorders' &&
+          {!isStaffView &&
+            burnSubTab === 'backorders' &&
             (report.staleBackorders.length === 0 ? (
               <div className="p-4 rounded-2xl bg-emerald-50 border border-emerald-200 text-xs font-bold text-emerald-800 flex items-center gap-2">
                 <CheckCircle2 className="w-4 h-4 text-emerald-600" />
@@ -1141,7 +1611,8 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
               </div>
             ))}
 
-          {burnSubTab === 'par' &&
+          {!isStaffView &&
+            burnSubTab === 'par' &&
             (report.parDriftItems.length === 0 ? (
               <div className="p-4 rounded-2xl bg-emerald-50 border border-emerald-200 text-xs font-bold text-emerald-800 flex items-center gap-2">
                 <CheckCircle2 className="w-4 h-4 text-emerald-600" />
@@ -1209,7 +1680,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
         </div>
       )}
 
-      {activeTab === 'revenue' && (
+      {!isStaffView && activeTab === 'revenue' && (
         <div className="space-y-4">
           <div className="flex items-center gap-2 overflow-x-auto pb-1">
             {(
@@ -1536,7 +2007,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
         </div>
       )}
 
-      {activeTab === 'health' && (
+      {!isStaffView && activeTab === 'health' && (
         <div className="space-y-4">
           <div className="flex items-center gap-2 overflow-x-auto pb-1">
             {(
@@ -1751,7 +2222,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
         </div>
       )}
 
-      {selectedWasteEvent && (
+      {!isStaffView && selectedWasteEvent && (
         <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/60 backdrop-blur-xs sm:p-4">
           <div className="w-full max-w-lg bg-white rounded-t-3xl sm:rounded-3xl shadow-2xl border border-gray-200 overflow-hidden max-h-[85vh] flex flex-col">
             <div className="bg-red-600 text-white px-5 py-4 flex items-start justify-between gap-3">

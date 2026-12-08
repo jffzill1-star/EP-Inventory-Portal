@@ -33,6 +33,7 @@ export interface WatchlistItem {
   supply: Supply;
   totalUsage: number;
   avgDailyBurn: number;
+  daysOfSupply?: number;
   isUnprotected: boolean;
   reason: string;
 }
@@ -42,6 +43,7 @@ export interface HuddleCriticalItem {
   unitCost: number;
   totalUsage: number;
   avgDailyBurn: number;
+  daysOfSupply?: number;
   coUsedWith: string[];
   linkedPhysicians: string[];
   belowParRatio?: number;
@@ -50,6 +52,7 @@ export interface HuddleCriticalItem {
 export interface PhysicianForecastSupply {
   catalogNo: string;
   description: string;
+  shortName: string;
   onHand: number;
   parLevel: number;
   unitCost: number;
@@ -213,10 +216,20 @@ function getSupplyUnitCost(
 }
 
 function isUnder50PctPar(s: Supply): boolean {
-  if (s.nonBillable) return false;
+  if (s.nonBillable || s.isTrunkStock) return false;
   const par = s.parLevel ?? 0;
   if (par <= 0) return false;
   return (s.quantityOnHand || 0) <= par * 0.5;
+}
+
+export function toShortSupplyName(description: string, fallbackCatalogNo: string): string {
+  const clean = (description || '').replace(/\s+/g, ' ').trim();
+  if (!clean) return fallbackCatalogNo;
+  const primaryClause = clean.split(/\s*[-–—|]\s*|\s*\(formerly/i)[0].trim() || clean;
+  if (primaryClause.length <= 32) return primaryClause;
+  const cut = primaryClause.slice(0, 31);
+  const lastSpace = cut.lastIndexOf(' ');
+  return `${lastSpace > 14 ? cut.slice(0, lastSpace) : cut}…`;
 }
 
 export function computeAnalyticsReports(
@@ -266,12 +279,14 @@ export function computeAnalyticsReports(
     const unitPrice = getSupplyUnitCost(s, analytics);
     totalInventoryValue += (s.quantityOnHand || 0) * unitPrice;
 
-    const st = getStockStatus(s.quantityOnHand, s.parLevel);
-    const isLow = st.status === 'low' || st.status === 'critical';
-    if (isLow) {
-      lowStockCount++;
-      if (s.criticalityTier === 'vital') caseStopperLowCount++;
-      if (s.rgCritical) rgCriticalLowCount++;
+    if (!s.isTrunkStock) {
+      const st = getStockStatus(s.quantityOnHand, s.parLevel);
+      const isLow = st.status === 'low' || st.status === 'critical';
+      if (isLow) {
+        lowStockCount++;
+        if (s.criticalityTier === 'vital') caseStopperLowCount++;
+        if (s.rgCritical) rgCriticalLowCount++;
+      }
     }
 
     const hasLoc = (locsByCat.get(s.catalogNo.trim().toUpperCase()) || []).length > 0;
@@ -665,50 +680,109 @@ export function computeAnalyticsReports(
 
   const highUsageWatch: WatchlistItem[] = [];
   const lowUsageWatch: WatchlistItem[] = [];
+  const staleCutoff = new Date(today);
+  staleCutoff.setDate(staleCutoff.getDate() - 60);
 
   for (const s of filteredSupplies) {
+    if (s.nonBillable) continue;
     const key = s.catalogNo.trim().toUpperCase();
     const totalUsage = burnByCat.get(key) || 0;
     if (totalUsage <= 0) continue;
 
     const avgDailyBurn = Number((totalUsage / activeDaySpan).toFixed(2));
+    const daysOfSupply =
+      avgDailyBurn > 0
+        ? Number(((s.quantityOnHand || 0) / avgDailyBurn).toFixed(1))
+        : undefined;
+    const onOrder = s.quantityOnOrder || 0;
+    const par = s.parLevel || 0;
     const isUnprotected =
-      (s.quantityOnOrder || 0) === 0 &&
-      (s.quantityOnHand <= (s.parLevel || 2) || avgDailyBurn >= 0.4);
-
-    const entry: WatchlistItem = {
-      supply: s,
-      totalUsage,
-      avgDailyBurn,
-      isUnprotected,
-      reason: isUnprotected
-        ? `High burn (${avgDailyBurn}/d) with 0 on order`
-        : `${totalUsage} total usage (${avgDailyBurn}/d)`,
-    };
+      !s.isTrunkStock &&
+      onOrder === 0 &&
+      ((par > 0 && s.quantityOnHand <= par) ||
+        (daysOfSupply !== undefined && daysOfSupply <= 7));
 
     if (totalUsage >= 5 || avgDailyBurn >= 0.35) {
-      highUsageWatch.push(entry);
-    } else {
-      lowUsageWatch.push(entry);
+      if (s.isTrunkStock) continue;
+
+      const atStockoutRisk =
+        isUnprotected ||
+        (daysOfSupply !== undefined && daysOfSupply <= 7) ||
+        (par > 0 && s.quantityOnHand <= par);
+
+      if (atStockoutRisk) {
+        const runwayLabel =
+          daysOfSupply !== undefined ? `${daysOfSupply}d runway` : `OH: ${s.quantityOnHand}`;
+        highUsageWatch.push({
+          supply: s,
+          totalUsage,
+          avgDailyBurn,
+          daysOfSupply,
+          isUnprotected,
+          reason: isUnprotected
+            ? `${runwayLabel} • 0 on order (${avgDailyBurn}/d)`
+            : `${runwayLabel} • ${onOrder} on order (${avgDailyBurn}/d)`,
+        });
+      }
+    } else if ((s.quantityOnHand || 0) > 0) {
+      const lotRec = analytics.lotSummaries?.[key];
+      const pacingRec = analytics.usagePacing?.[key];
+      let expiringSoon = false;
+      if (lotRec?.soonestExpiration) {
+        const expD = new Date(`${lotRec.soonestExpiration}T00:00:00`);
+        if (!Number.isNaN(expD.getTime()) && expD <= inHorizonDays) {
+          expiringSoon = true;
+        }
+      }
+
+      const lastUsedStr = pacingRec?.lastDateUsed || s.lastUsedDate;
+      let staleUsage = false;
+      if (lastUsedStr) {
+        const usedD = new Date(`${lastUsedStr.slice(0, 10)}T00:00:00`);
+        if (!Number.isNaN(usedD.getTime()) && usedD <= staleCutoff) {
+          staleUsage = true;
+        }
+      }
+
+      if (expiringSoon || staleUsage) {
+        lowUsageWatch.push({
+          supply: s,
+          totalUsage,
+          avgDailyBurn,
+          daysOfSupply,
+          isUnprotected: false,
+          reason: expiringSoon
+            ? `Slow burn (${avgDailyBurn}/d) • Exp ${lotRec?.soonestExpiration}`
+            : `Slow burn (${avgDailyBurn}/d) • Last used ${lastUsedStr?.slice(0, 10)}`,
+        });
+      }
     }
   }
 
-  highUsageWatch.sort((a, b) => b.totalUsage - a.totalUsage);
-  lowUsageWatch.sort((a, b) => a.totalUsage - b.totalUsage);
-  const highLowWatchlist = [...highUsageWatch.slice(0, 12), ...lowUsageWatch.slice(0, 12)];
+  highUsageWatch.sort((a, b) => {
+    const aDos = a.daysOfSupply ?? 999;
+    const bDos = b.daysOfSupply ?? 999;
+    if (aDos !== bDos) return aDos - bDos;
+    return b.totalUsage - a.totalUsage;
+  });
+  lowUsageWatch.sort((a, b) => (a.daysOfSupply ?? 999) - (b.daysOfSupply ?? 999));
 
-  // Huddle Critical:
-  // - Exclude non-billable items (no pars or reliable on-hand counts)
-  // - For >= $100 items: prioritize high-use + paired + physician-linked
-  // - For < $100 items: only include if >= 50% below par (onHand <= parLevel * 0.5)
+  const trimmedHighWatch = highUsageWatch.slice(0, 10);
+  const trimmedLowWatch = lowUsageWatch.slice(0, 10);
+  const highLowWatchlist = [...trimmedHighWatch, ...trimmedLowWatch];
+
   const morningHuddleCritical: HuddleCriticalItem[] = [];
   for (const s of filteredSupplies) {
-    if (s.nonBillable) continue;
+    if (s.nonBillable || s.isTrunkStock) continue;
 
     const key = s.catalogNo.trim().toUpperCase();
     const unitCost = getSupplyUnitCost(s, analytics);
     const totalUsage = burnByCat.get(key) || 0;
     const avgDailyBurn = Number((totalUsage / activeDaySpan).toFixed(2));
+    const daysOfSupply =
+      avgDailyBurn > 0
+        ? Number(((s.quantityOnHand || 0) / avgDailyBurn).toFixed(1))
+        : undefined;
 
     const coMap = coUsageCounts.get(key);
     const coUsedWith = coMap
@@ -729,42 +803,44 @@ export function computeAnalyticsReports(
     const isHighCost = unitCost >= 100;
     const isHighUse = totalUsage >= 5 || avgDailyBurn >= 0.35;
     const under50Par = isUnder50PctPar(s);
+    const lowRunwayHighCost =
+      (daysOfSupply !== undefined && daysOfSupply <= 5) ||
+      under50Par ||
+      (s.quantityOnHand || 0) <= 1;
+    const lowRunwayStandard =
+      under50Par ||
+      (avgDailyBurn >= 0.35 && daysOfSupply !== undefined && daysOfSupply <= 3);
 
-    if (isHighCost) {
-      if (isHighUse && coUsedWith.length > 0 && linkedPhysicians.length > 0) {
-        const par = s.parLevel || 0;
-        morningHuddleCritical.push({
-          supply: s,
-          unitCost,
-          totalUsage,
-          avgDailyBurn,
-          coUsedWith,
-          linkedPhysicians,
-          belowParRatio: par > 0 ? Number((s.quantityOnHand / par).toFixed(2)) : undefined,
-        });
-      }
-    } else if (under50Par) {
-      const par = s.parLevel || 1;
+    const qualifies = isHighCost
+      ? isHighUse && coUsedWith.length > 0 && linkedPhysicians.length > 0 && lowRunwayHighCost
+      : lowRunwayStandard;
+
+    if (qualifies) {
+      const par = s.parLevel || 0;
       morningHuddleCritical.push({
         supply: s,
         unitCost,
         totalUsage,
         avgDailyBurn,
+        daysOfSupply,
         coUsedWith,
         linkedPhysicians,
-        belowParRatio: Number((s.quantityOnHand / par).toFixed(2)),
+        belowParRatio: par > 0 ? Number((s.quantityOnHand / par).toFixed(2)) : undefined,
       });
     }
   }
 
   morningHuddleCritical.sort((a, b) => {
+    const aDos = a.daysOfSupply ?? 999;
+    const bDos = b.daysOfSupply ?? 999;
+    if (aDos !== bDos) return aDos - bDos;
     if (a.unitCost >= 100 && b.unitCost < 100) return -1;
     if (a.unitCost < 100 && b.unitCost >= 100) return 1;
     return b.totalUsage - a.totalUsage;
   });
 
-  // Physician Lab Day Huddle & Weekly Forecast:
-  // Exclude non-billable items; only flag < $100 items when >= 50% below par
+  const cappedHuddleCritical = morningHuddleCritical.slice(0, 12);
+
   const buildForecastForDay = (targetDayName: string): DayPhysicianForecast | null => {
     const entries: PhysicianForecastEntry[] = [];
 
@@ -789,13 +865,15 @@ export function computeAnalyticsReports(
           const unitCost = getSupplyUnitCost(sup, analytics);
           const par = sup.parLevel || 0;
           const stockStatus = getStockStatus(sup.quantityOnHand, sup.parLevel).status;
-          const isLow =
-            unitCost >= 100
-              ? stockStatus === 'low' || stockStatus === 'critical'
-              : isUnder50PctPar(sup);
+          const isLow = sup.isTrunkStock
+            ? false
+            : unitCost >= 100
+            ? stockStatus === 'low' || stockStatus === 'critical'
+            : isUnder50PctPar(sup);
           return {
             catalogNo: sup.catalogNo,
             description: sup.description,
+            shortName: toShortSupplyName(sup.description, sup.catalogNo),
             onHand: sup.quantityOnHand,
             parLevel: par,
             unitCost,
@@ -837,7 +915,7 @@ export function computeAnalyticsReports(
       : '';
 
   for (const s of filteredSupplies) {
-    if (s.nonBillable) continue;
+    if (s.nonBillable || s.isTrunkStock) continue;
     const key = s.catalogNo.trim().toUpperCase();
     const pacingRec = analytics.usagePacing?.[key];
     const currentPar = s.parLevel ?? pacingRec?.parLevel ?? 0;
@@ -1002,10 +1080,10 @@ export function computeAnalyticsReports(
     },
     heatMapDates,
     heatMapRows,
-    highUsageWatch,
-    lowUsageWatch,
+    highUsageWatch: trimmedHighWatch,
+    lowUsageWatch: trimmedLowWatch,
     highLowWatchlist,
-    morningHuddleCritical,
+    morningHuddleCritical: cappedHuddleCritical,
     huddleExpiring30dPulls,
     todayPhysicianForecast,
     upcomingPhysicianForecasts,

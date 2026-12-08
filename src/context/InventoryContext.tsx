@@ -56,8 +56,68 @@ import {
   archiveMonthlyTransactionsToCloud,
   ArchivedTxRow,
 } from '../utils/cloudArchive';
+import { sanitizeFloorMapLayout } from '../utils/floorMapBlueprint';
 
 export type HierarchyCategory = 'areas' | 'sections' | 'storageTypes';
+
+export type FloorMapDoorKind = 'single' | 'double' | 'sliding' | 'opening';
+export type FloorMapFixtureKind = 'cart' | 'rack' | 'aisle' | 'cabinet';
+export type FloorMapRotationDeg = 0 | 90 | 180 | 270;
+
+export interface FloorMapLabelPlacement {
+  id: string;
+  offsetX: number;
+  offsetY: number;
+  rotation: FloorMapRotationDeg;
+}
+
+export interface FloorMapFixture {
+  id: string;
+  kind: FloorMapFixtureKind;
+  label: string;
+  assetName?: string;
+  offsetX: number;
+  offsetY: number;
+  w: number;
+  h: number;
+  rotation?: FloorMapRotationDeg;
+  photoUrl?: string;
+}
+
+export interface FloorMapDoor {
+  id: string;
+  kind: FloorMapDoorKind;
+  x: number;
+  y: number;
+  width: number;
+  rotation: FloorMapRotationDeg;
+  routable: boolean;
+  zoneA?: string;
+  zoneB?: string;
+  label?: string;
+}
+
+export interface FloorMapZoneLayout {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  shortLabel: string;
+  color: string;
+  shape?: 'rect' | 'u_shape' | 'l_shape';
+  rotation?: FloorMapRotationDeg;
+  uArmThickness?: number;
+  hidden?: boolean;
+  boxAligned?: boolean;
+  parentArea?: string;
+  shortCode?: string;
+  microCode?: string;
+  labels?: FloorMapLabelPlacement[];
+  fixtures?: FloorMapFixture[];
+  doors?: FloorMapDoor[];
+}
+
+export type FloorMapLayoutConfig = Record<string, FloorMapZoneLayout>;
 
 export interface FullSystemSnapshot {
   version: number;
@@ -68,6 +128,7 @@ export interface FullSystemSnapshot {
   areas?: string[];
   sections?: string[];
   storageTypes?: string[];
+  floorMapLayout?: FloorMapLayoutConfig;
   flaggedItems?: FlagReviewItem[];
   substituteLinks?: SubstituteLink[];
   analyticsState?: AnalyticsState;
@@ -93,6 +154,9 @@ interface InventoryContextType {
   areas: string[];
   sections: string[];
   storageTypes: string[];
+  floorMapLayout: FloorMapLayoutConfig;
+  updateFloorMapZone: (areaName: string, updates: Partial<FloorMapZoneLayout>) => void;
+  setFloorMapLayout: React.Dispatch<React.SetStateAction<FloorMapLayoutConfig>>;
   activeRole: UserRole;
   setActiveRole: (role: UserRole) => void;
   flaggedItems: FlagReviewItem[];
@@ -229,6 +293,7 @@ const STORAGE_KEYS = {
   AREAS: 'ep_portal_areas_v1',
   SECTIONS: 'ep_portal_sections_v1',
   STORAGE_TYPES: 'ep_portal_storage_types_v1',
+  FLOOR_MAP: 'ep_portal_floor_map_v1',
   FLAGS: 'ep_portal_flags_v1',
   LOGS: 'ep_portal_logs_v1',
   SUBSTITUTES: 'ep_portal_substitutes_v1',
@@ -347,6 +412,15 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       return Array.isArray(parsed) && parsed.length > 0 ? parsed : DEFAULT_POSITION_PREFIXES;
     } catch {
       return DEFAULT_POSITION_PREFIXES;
+    }
+  });
+
+  const [floorMapLayout, setFloorMapLayout] = useState<FloorMapLayoutConfig>(() => {
+    try {
+      const saved = localStorage.getItem(STORAGE_KEYS.FLOOR_MAP);
+      return saved ? sanitizeFloorMapLayout(JSON.parse(saved) as FloorMapLayoutConfig) : {};
+    } catch {
+      return {};
     }
   });
 
@@ -573,8 +647,6 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         try {
           setIsSyncing(true);
 
-          // Single real-time listener on portalState/master (eliminates startup getDoc double-read
-          // and replaces 4 heavy analytics onSnapshot listeners with lightweight version stamps).
           unsubscribeMaster = onSnapshot(
             masterDocRef,
             (docSnap) => {
@@ -595,6 +667,7 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
                       areas,
                       sections,
                       storageTypes,
+                      floorMapLayout: sanitizeFloorMapLayout(floorMapLayout),
                       flaggedItems,
                       auditLogs,
                       substituteLinks,
@@ -621,7 +694,6 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
                 };
               }
 
-              // Sync only changed analytics slices on demand via version timestamps
               if (remoteVersions) {
                 const slices: BroadcastAnalyticsSlice[] = [
                   'analytics',
@@ -642,8 +714,6 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
                   );
                 }
               } else if (!legacyAnalyticsCheckedRef.current) {
-                // Backwards-compatible one-time hydration for databases created before
-                // analyticsVersions stamping was enabled.
                 legacyAnalyticsCheckedRef.current = true;
                 const slices: BroadcastAnalyticsSlice[] = [
                   'analytics',
@@ -666,6 +736,7 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
                 Array.isArray(data.areas) ||
                 Array.isArray(data.sections) ||
                 Array.isArray(data.storageTypes) ||
+                Boolean(data.floorMapLayout && typeof data.floorMapLayout === 'object') ||
                 Array.isArray(data.flaggedItems) ||
                 Array.isArray(data.substituteLinks) ||
                 (Array.isArray(data.auditLogs) && data.auditLogs.length > 0);
@@ -682,6 +753,9 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
               }
               if (Array.isArray(data.storageTypes) && data.storageTypes.length > 0) {
                 setStorageTypes(data.storageTypes);
+              }
+              if (data.floorMapLayout && typeof data.floorMapLayout === 'object') {
+                setFloorMapLayout(sanitizeFloorMapLayout(data.floorMapLayout as FloorMapLayoutConfig));
               }
               if (Array.isArray(data.flaggedItems)) setFlaggedItems(data.flaggedItems);
               if (Array.isArray(data.substituteLinks)) setSubstituteLinks(data.substituteLinks);
@@ -724,6 +798,9 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             }
             if (Array.isArray(data.state.storageTypes) && data.state.storageTypes.length > 0) {
               setStorageTypes(data.state.storageTypes);
+            }
+            if (data.state.floorMapLayout && typeof data.state.floorMapLayout === 'object') {
+              setFloorMapLayout(data.state.floorMapLayout as FloorMapLayoutConfig);
             }
             setFlaggedItems(data.state.flaggedItems || []);
             if (Array.isArray(data.state.substituteLinks)) {
@@ -787,7 +864,6 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     }
   };
 
-  // Flush any batched master edits if the user backgrounds or closes the tab
   useEffect(() => {
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'hidden' && pendingMasterPayloadRef.current) {
@@ -820,6 +896,7 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       localStorage.setItem(STORAGE_KEYS.AREAS, JSON.stringify(areas));
       localStorage.setItem(STORAGE_KEYS.SECTIONS, JSON.stringify(sections));
       localStorage.setItem(STORAGE_KEYS.STORAGE_TYPES, JSON.stringify(storageTypes));
+      localStorage.setItem(STORAGE_KEYS.FLOOR_MAP, JSON.stringify(floorMapLayout));
       localStorage.setItem(STORAGE_KEYS.FLAGS, JSON.stringify(flaggedItems));
       localStorage.setItem(STORAGE_KEYS.LOGS, JSON.stringify(auditLogs));
       localStorage.setItem(STORAGE_KEYS.SUBSTITUTES, JSON.stringify(substituteLinks));
@@ -840,6 +917,7 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       areas,
       sections,
       storageTypes,
+      floorMapLayout: sanitizeFloorMapLayout(floorMapLayout),
       flaggedItems,
       auditLogs,
       substituteLinks,
@@ -862,6 +940,7 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     areas,
     sections,
     storageTypes,
+    floorMapLayout,
     flaggedItems,
     auditLogs,
     substituteLinks,
@@ -949,8 +1028,6 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
               ...nextVersions,
             });
 
-            // If a master write is already queued, fold the version stamp into it (0 extra writes).
-            // Otherwise, send a tiny field-level updateDoc so all connected clients auto-sync immediately.
             if (pendingMasterPayloadRef.current && masterWriteTimerRef.current !== null) {
               pendingMasterPayloadRef.current = {
                 ...pendingMasterPayloadRef.current,
@@ -999,6 +1076,20 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     if (authRole === 'Administrator') {
       setRoleOverride(targetRole === authRole ? null : targetRole);
     }
+  };
+
+  const updateFloorMapZone = (areaName: string, updates: Partial<FloorMapZoneLayout>) => {
+    setFloorMapLayout((prev) => {
+      const existing = prev[areaName];
+      if (!existing) return prev;
+      return {
+        ...prev,
+        [areaName]: {
+          ...existing,
+          ...updates,
+        },
+      };
+    });
   };
 
   const quickAdjustQuantity = (catalogNo: string, delta: number) => {
@@ -1847,6 +1938,16 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           loc.area.toLowerCase() === oldValue.toLowerCase() ? { ...loc, area: cleanNew } : loc
         )
       );
+      setFloorMapLayout((prev) => {
+        if (!prev[oldValue]) return prev;
+        const copy = { ...prev };
+        copy[cleanNew] = {
+          ...copy[oldValue],
+          shortLabel: copy[oldValue].shortLabel === oldValue.slice(0, 18) ? cleanNew.slice(0, 18) : copy[oldValue].shortLabel,
+        };
+        delete copy[oldValue];
+        return copy;
+      });
     } else if (category === 'sections') {
       setLocations((prev) =>
         prev.map((loc) =>
@@ -1903,6 +2004,7 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     setAreas(DEFAULT_AREAS);
     setSections(INITIAL_SUB_ZONES);
     setStorageTypes(DEFAULT_POSITION_PREFIXES);
+    setFloorMapLayout({});
     setFlaggedItems([]);
     setSubstituteLinks([]);
     markAnalyticsDirty('analytics', 'monthlyUsage', 'txFingerprints', 'usagePacing');
@@ -2216,7 +2318,6 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     const result: SmartSyncResult = { errors: [] };
     const touchedSlices = new Set<AnalyticsSliceKey>();
 
-    // Load deduplication fingerprints on demand ONLY when a Transaction Detail CSV is being imported
     const hasTransactionFile = previews.some(
       (f) => f.kind === 'transaction_detail' && Boolean(f.csvText)
     );
@@ -2464,6 +2565,7 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       areas,
       sections,
       storageTypes,
+      floorMapLayout,
       flaggedItems,
       substituteLinks,
       analyticsState,
@@ -2496,6 +2598,9 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       }
       if (Array.isArray(parsed.storageTypes) && parsed.storageTypes.length > 0) {
         setStorageTypes(parsed.storageTypes);
+      }
+      if (parsed.floorMapLayout && typeof parsed.floorMapLayout === 'object') {
+        setFloorMapLayout(sanitizeFloorMapLayout(parsed.floorMapLayout));
       }
       if (Array.isArray(parsed.flaggedItems)) {
         setFlaggedItems(parsed.flaggedItems);
@@ -2625,6 +2730,9 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       areas,
       sections,
       storageTypes,
+      floorMapLayout,
+      updateFloorMapZone,
+      setFloorMapLayout,
       activeRole,
       setActiveRole,
       flaggedItems,
@@ -2684,6 +2792,7 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       areas,
       sections,
       storageTypes,
+      floorMapLayout,
       activeRole,
       flaggedItems,
       auditLogs,

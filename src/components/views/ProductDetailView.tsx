@@ -33,6 +33,7 @@ import {
   Activity,
   Users,
   Archive,
+  MapPinOff,
 } from 'lucide-react';
 import {
   Supply,
@@ -109,7 +110,6 @@ export const ProductDetailView: React.FC<ProductDetailViewProps> = ({
   const [addingAlias, setAddingAlias] = useState(false);
   const [newAliasDraft, setNewAliasDraft] = useState('');
 
-  // Long-press / hover explanation banner for compact flag icons
   const [activeIconHint, setActiveIconHint] = useState<string | null>(null);
   const hintTimerRef = useRef<number | null>(null);
 
@@ -340,7 +340,6 @@ export const ProductDetailView: React.FC<ProductDetailViewProps> = ({
   const lifecycle = supply.lifecycleStatus || 'active';
   const lotInfo = analyticsState.lotSummaries[supply.catalogNo.trim().toUpperCase()];
 
-  // Filter out QSight storage-asset names from displayed clinical aliases
   const aliasList = (supply.alias || '')
     .split(/\s*\|\s*|\s*;\s*/)
     .map((a) => a.trim())
@@ -455,6 +454,14 @@ export const ProductDetailView: React.FC<ProductDetailViewProps> = ({
     }
   };
 
+  const hasAnyStatusTag = Boolean(
+    supply.isArchived ||
+      supply.hasNoLocation ||
+      supply.criticalityTier === 'vital' ||
+      supply.rgCritical ||
+      supply.isTrunkStock
+  );
+
   return (
     <div className="max-w-2xl mx-auto px-4 pt-3 pb-6 space-y-3.5">
       <QuickSearchBar
@@ -475,7 +482,7 @@ export const ProductDetailView: React.FC<ProductDetailViewProps> = ({
         )}
 
         {/* 1. HEADER: Product Name + REF/CAT# + Action Buttons */}
-        <div className="p-5 sm:p-6 border-b border-gray-100">
+        <div className="p-4 sm:p-5 border-b border-gray-100">
           <div className="flex items-start justify-between gap-3">
             <div className="flex-1 min-w-0">
               <h1 className="text-lg sm:text-xl font-black text-gray-900 leading-snug">
@@ -505,28 +512,35 @@ export const ProductDetailView: React.FC<ProductDetailViewProps> = ({
               </div>
 
               {/* Status Badges */}
-              <div className="flex items-center gap-1.5 flex-wrap mt-2">
-                {supply.isArchived && (
-                  <span className="inline-flex items-center gap-1 text-[10px] font-extrabold uppercase px-2 py-0.5 rounded-full bg-slate-200 text-slate-800 border border-slate-300">
-                    <Archive className="w-3 h-3" /> Archived
-                  </span>
-                )}
-                {supply.criticalityTier === 'vital' && (
-                  <span className="inline-flex items-center gap-1 text-[10px] font-extrabold uppercase px-2 py-0.5 rounded-full bg-red-100 text-red-800 border border-red-200">
-                    <ShieldAlert className="w-3 h-3" /> Case-Stopper
-                  </span>
-                )}
-                {supply.rgCritical && (
-                  <span className="inline-flex items-center gap-1 text-[10px] font-extrabold uppercase px-2 py-0.5 rounded-full bg-purple-100 text-purple-800 border border-purple-200">
-                    <Receipt className="w-3 h-3" /> RG-Critical
-                  </span>
-                )}
-                {supply.isTrunkStock && (
-                  <span className="inline-flex items-center gap-1 text-[10px] font-extrabold uppercase px-2 py-0.5 rounded-full bg-slate-200 text-slate-800 border border-slate-300">
-                    <Truck className="w-3 h-3" /> Trunk / Rep Stock
-                  </span>
-                )}
-              </div>
+              {hasAnyStatusTag && (
+                <div className="flex items-center gap-1.5 flex-wrap mt-2">
+                  {supply.hasNoLocation && (
+                    <span className="inline-flex items-center gap-1 text-[10px] font-extrabold uppercase px-2 py-0.5 rounded-full bg-zinc-200 text-zinc-800 border border-zinc-300">
+                      <MapPinOff className="w-3 h-3" /> No Location
+                    </span>
+                  )}
+                  {supply.isArchived && (
+                    <span className="inline-flex items-center gap-1 text-[10px] font-extrabold uppercase px-2 py-0.5 rounded-full bg-slate-200 text-slate-800 border border-slate-300">
+                      <Archive className="w-3 h-3" /> Archived
+                    </span>
+                  )}
+                  {supply.criticalityTier === 'vital' && (
+                    <span className="inline-flex items-center gap-1 text-[10px] font-extrabold uppercase px-2 py-0.5 rounded-full bg-red-100 text-red-800 border border-red-200">
+                      <ShieldAlert className="w-3 h-3" /> Case-Stopper
+                    </span>
+                  )}
+                  {supply.rgCritical && (
+                    <span className="inline-flex items-center gap-1 text-[10px] font-extrabold uppercase px-2 py-0.5 rounded-full bg-purple-100 text-purple-800 border border-purple-200">
+                      <Receipt className="w-3 h-3" /> RG-Critical
+                    </span>
+                  )}
+                  {supply.isTrunkStock && (
+                    <span className="inline-flex items-center gap-1 text-[10px] font-extrabold uppercase px-2 py-0.5 rounded-full bg-slate-200 text-slate-800 border border-slate-300">
+                      <Truck className="w-3 h-3" /> Trunk / Rep Stock
+                    </span>
+                  )}
+                </div>
+              )}
 
               {/* Labeled Clinical Aliases */}
               {aliasList.length > 0 && (
@@ -579,7 +593,7 @@ export const ProductDetailView: React.FC<ProductDetailViewProps> = ({
         {/* ASSERTIVE 30 / 60 / 90 EXPIRATION ALERT BANNER */}
         {expirationAlert && (
           <div
-            className={`px-5 py-3.5 border-b-2 flex items-center justify-between gap-3 flex-wrap ${
+            className={`px-5 py-3 border-b-2 flex items-center justify-between gap-3 flex-wrap ${
               expirationAlert.severity === 'red'
                 ? 'bg-red-600 text-white border-red-700'
                 : expirationAlert.severity === 'amber'
@@ -626,9 +640,9 @@ export const ProductDetailView: React.FC<ProductDetailViewProps> = ({
           </div>
         )}
 
-        {/* 2. WHERE IT IS FOUND (Removed redundant blue + Add Location pill) */}
-        <div className="p-5 sm:p-6 bg-slate-50/70 border-b border-gray-100 space-y-3">
-          <div className="flex items-center justify-between gap-2 flex-wrap">
+        {/* 2. WHERE IT IS FOUND */}
+        <div className="p-4 sm:p-5 bg-slate-50/70 border-b border-gray-100 space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
             <span className="text-[11px] font-extrabold uppercase tracking-wider text-gray-500 flex items-center gap-1.5">
               <MapPin className="w-4 h-4 text-[#0078D4]" />
               Where It Is Found
@@ -638,13 +652,52 @@ export const ProductDetailView: React.FC<ProductDetailViewProps> = ({
                 </span>
               )}
             </span>
+
+            {canManageLocations && !supply.hasNoLocation && (
+              <button
+                type="button"
+                onClick={handleOpenAddLocation}
+                className="px-2.5 py-1 rounded-lg bg-[#0078D4] hover:bg-[#106EBE] active:scale-95 text-white text-[11px] font-bold flex items-center gap-1 shadow-2xs transition"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>{activeLocations.length === 0 ? 'Add Location' : 'Add Spot'}</span>
+              </button>
+            )}
           </div>
 
-          {activeLocations.length === 0 ? (
-            <div className="bg-amber-50/90 rounded-2xl p-4 border border-dashed border-amber-300 flex items-center justify-between gap-3 flex-wrap">
+          {supply.hasNoLocation && activeLocations.length === 0 ? (
+            <div className="bg-zinc-100/90 rounded-2xl p-3.5 border border-zinc-300 flex items-center justify-between gap-3 flex-wrap">
               <div className="flex items-center gap-2.5">
-                <div className="w-9 h-9 rounded-xl bg-amber-100 text-amber-700 flex items-center justify-center shrink-0">
-                  <AlertTriangle className="w-5 h-5" />
+                <div className="w-8 h-8 rounded-xl bg-zinc-200 text-zinc-700 flex items-center justify-center shrink-0">
+                  <MapPinOff className="w-4 h-4" />
+                </div>
+                <div>
+                  <p className="text-xs sm:text-sm font-extrabold text-zinc-900">
+                    No Physical Location (Virtual / Billing SKU)
+                  </p>
+                  <p className="text-[11px] text-zinc-600">
+                    Used for encounter billing/bundles; excluded from physical shelf mapping.
+                  </p>
+                </div>
+              </div>
+
+              {canManageLocations && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    updateSupply(supply.catalogNo, { hasNoLocation: false })
+                  }
+                  className="px-3 py-1.5 bg-white hover:bg-zinc-50 text-zinc-800 border border-zinc-300 font-bold rounded-xl text-xs transition"
+                >
+                  Clear No Location
+                </button>
+              )}
+            </div>
+          ) : activeLocations.length === 0 ? (
+            <div className="bg-amber-50/90 rounded-2xl p-3.5 border border-dashed border-amber-300 flex items-center justify-between gap-3 flex-wrap">
+              <div className="flex items-center gap-2.5">
+                <div className="w-8 h-8 rounded-xl bg-amber-100 text-amber-700 flex items-center justify-center shrink-0">
+                  <AlertTriangle className="w-4 h-4" />
                 </div>
                 <div>
                   <p className="text-xs sm:text-sm font-extrabold text-amber-950">
@@ -654,29 +707,20 @@ export const ProductDetailView: React.FC<ProductDetailViewProps> = ({
                   </p>
                   <p className="text-[11px] text-amber-800">
                     {supply.isTrunkStock
-                      ? 'Optional: assign a backup location if kept on-site.'
-                      : 'Not yet mapped to a cart, cabinet, or shelf.'}
+                      ? 'Optional: tap Add Location if kept on-site.'
+                      : 'Tap Add Location above to map to a cart, cabinet, or shelf.'}
                   </p>
                 </div>
               </div>
 
-              {canManageLocations ? (
-                <button
-                  type="button"
-                  onClick={handleOpenAddLocation}
-                  className="px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white font-bold rounded-xl text-xs shadow-xs transition flex items-center gap-1.5"
-                >
-                  <Plus className="w-4 h-4" />
-                  <span>Assign Location</span>
-                </button>
-              ) : (
+              {!canManageLocations && (
                 <span className="text-[11px] font-semibold text-amber-800 flex items-center gap-1">
                   <Lock className="w-3 h-3" /> Coordinator/Admin needed
                 </span>
               )}
             </div>
           ) : (
-            <div className="space-y-2.5">
+            <div className="space-y-2">
               {activeLocations.map((loc, index) => {
                 const formattedAddress = formatDynamicAddress(loc);
                 const coLocatedSupplies =
@@ -690,10 +734,10 @@ export const ProductDetailView: React.FC<ProductDetailViewProps> = ({
                 return (
                   <div
                     key={loc.id}
-                    className="p-3.5 sm:p-4 rounded-2xl bg-white border border-gray-200/90 shadow-2xs space-y-2.5"
+                    className="p-3 sm:p-3.5 rounded-2xl bg-white border border-gray-200/90 shadow-2xs space-y-2"
                   >
                     <div className="flex items-start justify-between gap-3">
-                      <div className="flex items-start gap-3 min-w-0 flex-1">
+                      <div className="flex items-start gap-2.5 min-w-0 flex-1">
                         <div className="w-8 h-8 rounded-xl bg-emerald-50 text-emerald-600 flex items-center justify-center shrink-0 mt-0.5">
                           <MapPin className="w-4 h-4" />
                         </div>
@@ -734,7 +778,7 @@ export const ProductDetailView: React.FC<ProductDetailViewProps> = ({
                     </div>
 
                     {otherSkusAtSpot.length > 0 && (
-                      <div className="pl-11">
+                      <div className="pl-10">
                         <button
                           type="button"
                           onClick={() =>
@@ -788,8 +832,8 @@ export const ProductDetailView: React.FC<ProductDetailViewProps> = ({
           )}
         </div>
 
-        {/* 3. QUANTITY ON HAND (Keeps red Out of Stock pill) */}
-        <div className="p-5 sm:p-6 flex items-center justify-between gap-4">
+        {/* 3. QUANTITY ON HAND */}
+        <div className="p-4 sm:p-5 flex items-center justify-between gap-4">
           <div>
             <span className="text-[11px] font-extrabold uppercase tracking-wider text-gray-500 flex items-center gap-1.5">
               <Package className="w-4 h-4 text-[#0078D4]" />
@@ -819,12 +863,12 @@ export const ProductDetailView: React.FC<ProductDetailViewProps> = ({
           </div>
         </div>
 
-        {/* 4. BOTTOM SPECIFICATIONS, USAGE & CONTROLS DROPDOWN BAR */}
+        {/* 4. SPECIFICATIONS, USAGE & CONTROLS TOGGLE */}
         <button
           type="button"
           onClick={() => setDetailsExpanded((prev) => !prev)}
           aria-expanded={detailsExpanded}
-          className="w-full px-5 py-3.5 bg-slate-50 hover:bg-blue-50/70 border-t border-gray-200/80 flex items-center justify-between text-xs font-extrabold text-[#0078D4] transition"
+          className="w-full px-5 py-3 bg-slate-50 hover:bg-blue-50/70 border-t border-gray-200/80 flex items-center justify-between text-xs font-extrabold text-[#0078D4] transition"
         >
           <span className="flex items-center gap-2 uppercase tracking-wider">
             <SlidersHorizontal className="w-4 h-4" />
@@ -843,21 +887,70 @@ export const ProductDetailView: React.FC<ProductDetailViewProps> = ({
 
         {/* EXPANDABLE DRAWER */}
         {detailsExpanded && (
-          <div className="p-5 sm:p-6 bg-slate-50 border-t border-blue-100 space-y-5 animate-in fade-in duration-150">
-            {/* Compact Icon Controls: Clinical Criticality & Report Flags */}
+          <div className="p-4 sm:p-5 bg-slate-50 border-t border-blue-100 space-y-3.5 animate-in fade-in duration-150">
+            {/* 1. COMBINED LIFECYCLE & FLAGS CARD */}
             {canManageLocations && (
-              <div className="p-3.5 bg-white rounded-2xl border border-blue-200/80 space-y-2.5 text-xs">
-                <div className="font-bold text-gray-800 flex items-center justify-between flex-wrap gap-2">
-                  <span className="flex items-center gap-1.5">
-                    <ShieldAlert className="w-4 h-4 text-red-600" />
-                    Clinical Criticality &amp; Report Flags
+              <div className="p-3.5 bg-white rounded-2xl border border-blue-200/80 space-y-3 text-xs">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <span className="font-bold text-gray-800 flex items-center gap-1.5">
+                    <ArrowRightLeft className="w-4 h-4 text-indigo-600" />
+                    Lifecycle &amp; Criticality Flags
                   </span>
                   <span className="text-[10px] text-gray-400">
                     Hover or long-press an icon for details
                   </span>
                 </div>
 
-                <div className="grid grid-cols-5 gap-2">
+                {/* Supply Lifecycle Segmented Control */}
+                <div className="grid grid-cols-3 gap-1.5">
+                  {(
+                    [
+                      { id: 'active', label: 'Active' },
+                      { id: 'backorder', label: 'Backordered' },
+                    ] as { id: LifecycleStatus; label: string }[]
+                  ).map((opt) => {
+                    const isSelected = !supply.isArchived && lifecycle === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => {
+                          if (supply.isArchived) {
+                            setSupplyArchived(supply.catalogNo, false, 'manual_item');
+                          }
+                          setSupplyLifecycle(supply.catalogNo, opt.id);
+                        }}
+                        className={`py-1.5 px-2 rounded-xl border text-center font-bold text-[11px] transition ${
+                          isSelected
+                            ? opt.id === 'active'
+                              ? 'bg-emerald-600 text-white border-emerald-600'
+                              : 'bg-amber-500 text-white border-amber-500'
+                            : 'bg-gray-50 hover:bg-gray-100 text-gray-700 border-gray-200'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setSupplyArchived(supply.catalogNo, !supply.isArchived, 'manual_item')
+                    }
+                    className={`py-1.5 px-2 rounded-xl border text-center font-bold text-[11px] transition flex items-center justify-center gap-1 ${
+                      supply.isArchived
+                        ? 'bg-slate-800 text-white border-slate-800'
+                        : 'bg-gray-50 hover:bg-gray-100 text-gray-700 border-gray-200'
+                    }`}
+                  >
+                    <Archive className="w-3.5 h-3.5" />
+                    <span>Archived</span>
+                  </button>
+                </div>
+
+                {/* 5 Criticality, Billing & Location Flags */}
+                <div className="grid grid-cols-3 sm:grid-cols-5 gap-1.5 pt-1 border-t border-gray-100">
                   {[
                     {
                       id: 'vital',
@@ -902,14 +995,14 @@ export const ProductDetailView: React.FC<ProductDetailViewProps> = ({
                         updateSupply(supply.catalogNo, { nonBillable: !supply.nonBillable }),
                     },
                     {
-                      id: 'archive',
-                      label: 'Archive',
-                      hint: 'Archive: Excludes item from active SKU/location metrics while keeping it searchable.',
-                      active: Boolean(supply.isArchived),
-                      activeCls: 'bg-red-600 text-white border-red-600',
-                      icon: Archive,
+                      id: 'nolocation',
+                      label: 'No Location',
+                      hint: 'No Location: Virtual/billing SKU (e.g., PPPR bundle charge) with no physical shelf.',
+                      active: Boolean(supply.hasNoLocation),
+                      activeCls: 'bg-zinc-700 text-white border-zinc-700',
+                      icon: MapPinOff,
                       onClick: () =>
-                        setSupplyArchived(supply.catalogNo, !supply.isArchived, 'manual_item'),
+                        updateSupply(supply.catalogNo, { hasNoLocation: !supply.hasNoLocation }),
                     },
                   ].map((flagBtn) => {
                     const Icon = flagBtn.icon;
@@ -924,13 +1017,13 @@ export const ProductDetailView: React.FC<ProductDetailViewProps> = ({
                         onPointerUp={endIconHintPress}
                         onPointerCancel={endIconHintPress}
                         onClick={flagBtn.onClick}
-                        className={`py-2.5 px-1.5 rounded-xl border flex flex-col items-center justify-center gap-1 transition ${
+                        className={`py-2 px-1 rounded-xl border flex flex-col items-center justify-center gap-1 transition ${
                           flagBtn.active
                             ? flagBtn.activeCls
                             : 'bg-gray-50 hover:bg-gray-100 text-gray-600 border-gray-200'
                         }`}
                       >
-                        <Icon className="w-4 h-4" />
+                        <Icon className="w-3.5 h-3.5" />
                         <span className="text-[10px] font-bold truncate max-w-full">
                           {flagBtn.label}
                         </span>
@@ -947,8 +1040,137 @@ export const ProductDetailView: React.FC<ProductDetailViewProps> = ({
               </div>
             )}
 
-            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
-              <div className="p-3 bg-white rounded-xl border border-gray-200/80">
+            {/* 2. SPLIT ROW: LAB ALIASES + UDI / GTIN */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
+              <div className="p-3 bg-white rounded-2xl border border-gray-200/80 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-bold text-gray-700 flex items-center gap-1.5">
+                    <Tag className="w-3.5 h-3.5 text-[#0078D4]" />
+                    Lab Aliases
+                  </span>
+                  {canManageAliases && !addingAlias && (
+                    <button
+                      type="button"
+                      onClick={() => setAddingAlias(true)}
+                      className="text-[#0078D4] hover:underline font-bold flex items-center gap-0.5 text-[11px]"
+                    >
+                      <Plus className="w-3 h-3" />
+                      <span>Add</span>
+                    </button>
+                  )}
+                </div>
+
+                {aliasList.length === 0 ? (
+                  <p className="text-gray-400 italic text-[11px]">No lab aliases linked yet.</p>
+                ) : (
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    {aliasList.map((a, idx) => (
+                      <span
+                        key={idx}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-blue-50 text-blue-900 font-semibold border border-blue-200/80 text-[11px]"
+                      >
+                        <span>{a}</span>
+                        {canManageAliases && (
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveAlias(a)}
+                            className="text-blue-400 hover:text-red-600 transition"
+                          >
+                            <X className="w-3 h-3" />
+                          </button>
+                        )}
+                      </span>
+                    ))}
+                  </div>
+                )}
+
+                {canManageAliases && addingAlias && (
+                  <form onSubmit={handleAddAlias} className="flex items-center gap-1.5 pt-1">
+                    <input
+                      type="text"
+                      autoFocus
+                      value={newAliasDraft}
+                      onChange={(e) => setNewAliasDraft(e.target.value)}
+                      placeholder="Add alias..."
+                      className="flex-1 min-w-0 px-2.5 py-1 bg-gray-50 border border-gray-200 rounded-lg text-xs focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#0078D4]"
+                    />
+                    <button
+                      type="submit"
+                      className="px-2.5 py-1 bg-[#0078D4] text-white font-bold rounded-lg text-[11px]"
+                    >
+                      Save
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAddingAlias(false);
+                        setNewAliasDraft('');
+                      }}
+                      className="px-2 py-1 bg-gray-100 text-gray-600 font-semibold rounded-lg text-[11px]"
+                    >
+                      ✕
+                    </button>
+                  </form>
+                )}
+              </div>
+
+              <div className="p-3 bg-white rounded-2xl border border-gray-200/80 space-y-2 flex flex-col justify-between">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-bold text-gray-700 flex items-center gap-1.5">
+                    <Barcode className="w-3.5 h-3.5 text-slate-500" />
+                    UDI / GTIN
+                  </span>
+                  {canEditProductId && !editingProductId && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setProductIdDraft(supply.productId || '');
+                        setEditingProductId(true);
+                      }}
+                      className="text-[#0078D4] hover:underline font-bold text-[11px]"
+                    >
+                      {supply.productId ? 'Edit' : '+ Link'}
+                    </button>
+                  )}
+                </div>
+
+                {!editingProductId ? (
+                  <div>
+                    <span className="font-mono font-bold text-gray-900 bg-gray-100 px-2 py-0.5 rounded text-[11px] inline-block">
+                      {supply.productId || 'Not linked'}
+                    </span>
+                  </div>
+                ) : (
+                  <form onSubmit={handleSaveProductId} className="flex items-center gap-1.5">
+                    <input
+                      type="text"
+                      autoFocus
+                      value={productIdDraft}
+                      onChange={(e) => setProductIdDraft(e.target.value)}
+                      placeholder="14-digit GTIN..."
+                      className="flex-1 min-w-0 px-2.5 py-1 bg-gray-50 border border-gray-200 rounded-lg font-mono text-xs focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#0078D4]"
+                    />
+                    <button
+                      type="submit"
+                      className="px-2.5 py-1 bg-[#0078D4] text-white font-bold rounded-lg text-[11px]"
+                    >
+                      Save
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setEditingProductId(false)}
+                      className="px-2 py-1 bg-gray-100 text-gray-600 font-semibold rounded-lg text-[11px]"
+                    >
+                      ✕
+                    </button>
+                  </form>
+                )}
+              </div>
+            </div>
+
+            {/* 3. COMPACT INVENTORY & COST METRICS (3x2 Grid) */}
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+              <div className="p-2.5 bg-white rounded-xl border border-gray-200/80">
                 <span className="block text-[10px] font-bold text-gray-400 uppercase">
                   Catalog # (REF/CAT)
                 </span>
@@ -957,7 +1179,7 @@ export const ProductDetailView: React.FC<ProductDetailViewProps> = ({
                 </span>
               </div>
 
-              <div className="p-3 bg-white rounded-xl border border-gray-200/80">
+              <div className="p-2.5 bg-white rounded-xl border border-gray-200/80">
                 <span className="block text-[10px] font-bold text-gray-400 uppercase">
                   Par Level
                 </span>
@@ -966,7 +1188,7 @@ export const ProductDetailView: React.FC<ProductDetailViewProps> = ({
                 </span>
               </div>
 
-              <div className="p-3 bg-white rounded-xl border border-gray-200/80">
+              <div className="p-2.5 bg-white rounded-xl border border-gray-200/80">
                 <span className="block text-[10px] font-bold text-gray-400 uppercase">
                   Qty On Order
                 </span>
@@ -975,7 +1197,7 @@ export const ProductDetailView: React.FC<ProductDetailViewProps> = ({
                 </span>
               </div>
 
-              <div className="p-3 bg-white rounded-xl border border-gray-200/80">
+              <div className="p-2.5 bg-white rounded-xl border border-gray-200/80">
                 <span className="block text-[10px] font-bold text-gray-400 uppercase flex items-center gap-0.5">
                   <DollarSign className="w-3 h-3 text-emerald-600" />
                   Unit Cost
@@ -987,7 +1209,7 @@ export const ProductDetailView: React.FC<ProductDetailViewProps> = ({
                 </span>
               </div>
 
-              <div className="p-3 bg-white rounded-xl border border-gray-200/80">
+              <div className="p-2.5 bg-white rounded-xl border border-gray-200/80">
                 <span className="block text-[10px] font-bold text-gray-400 uppercase">
                   Manufacturer
                 </span>
@@ -996,7 +1218,7 @@ export const ProductDetailView: React.FC<ProductDetailViewProps> = ({
                 </span>
               </div>
 
-              <div className="p-3 bg-white rounded-xl border border-gray-200/80">
+              <div className="p-2.5 bg-white rounded-xl border border-gray-200/80">
                 <span className="block text-[10px] font-bold text-gray-400 uppercase">
                   Category / Dept
                 </span>
@@ -1006,7 +1228,7 @@ export const ProductDetailView: React.FC<ProductDetailViewProps> = ({
               </div>
 
               {supply.epicCdm && (
-                <div className="p-3 bg-white rounded-xl border border-gray-200/80 col-span-2 sm:col-span-3">
+                <div className="p-2.5 bg-white rounded-xl border border-gray-200/80 col-span-2 sm:col-span-3">
                   <span className="block text-[10px] font-bold text-gray-400 uppercase">
                     Epic CDM Code
                   </span>
@@ -1017,8 +1239,9 @@ export const ProductDetailView: React.FC<ProductDetailViewProps> = ({
               )}
             </div>
 
+            {/* ACTIVE LOTS */}
             {lotInfo && lotInfo.lots.length > 0 && (
-              <div className="p-3.5 bg-white rounded-2xl border border-gray-200/80 space-y-2 text-xs">
+              <div className="p-3 bg-white rounded-2xl border border-gray-200/80 space-y-2 text-xs">
                 <div className="font-bold text-gray-700 flex items-center justify-between">
                   <span className="flex items-center gap-1.5">
                     <Calendar className="w-4 h-4 text-emerald-600" />
@@ -1044,169 +1267,22 @@ export const ProductDetailView: React.FC<ProductDetailViewProps> = ({
               </div>
             )}
 
-            <div className="p-3.5 bg-white rounded-2xl border border-gray-200/80 space-y-2.5 text-xs">
-              <div className="flex items-center justify-between gap-2 flex-wrap">
-                <div className="flex items-center gap-1.5">
-                  <Tag className="w-4 h-4 text-[#0078D4]" />
-                  <span className="font-bold text-gray-700">Also Known As (Lab Aliases):</span>
-                </div>
-
-                {canManageAliases && !addingAlias && (
-                  <button
-                    type="button"
-                    onClick={() => setAddingAlias(true)}
-                    className="text-[#0078D4] hover:underline font-bold flex items-center gap-1"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    <span>Add Alias</span>
-                  </button>
-                )}
-              </div>
-
-              {aliasList.length === 0 ? (
-                <p className="text-gray-400 italic">No lab aliases linked yet.</p>
-              ) : (
-                <div className="flex items-center gap-1.5 flex-wrap">
-                  {aliasList.map((a, idx) => (
-                    <span
-                      key={idx}
-                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-blue-50 text-blue-900 font-semibold border border-blue-200/80"
-                    >
-                      <span>{a}</span>
-                      {canManageAliases && (
-                        <button
-                          type="button"
-                          onClick={() => handleRemoveAlias(a)}
-                          className="text-blue-400 hover:text-red-600 transition"
-                        >
-                          <X className="w-3.5 h-3.5" />
-                        </button>
-                      )}
-                    </span>
-                  ))}
-                </div>
-              )}
-
-              {canManageAliases && addingAlias && (
-                <form
-                  onSubmit={handleAddAlias}
-                  className="flex items-center gap-2 flex-wrap pt-2 border-t border-gray-100"
-                >
-                  <input
-                    type="text"
-                    autoFocus
-                    value={newAliasDraft}
-                    onChange={(e) => setNewAliasDraft(e.target.value)}
-                    placeholder="Enter common lab alias..."
-                    className="flex-1 min-w-[200px] px-3 py-1.5 bg-gray-50 border border-gray-200 rounded-lg text-xs focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#0078D4]"
-                  />
-                  <button
-                    type="submit"
-                    className="px-3 py-1.5 bg-[#0078D4] text-white font-bold rounded-lg flex items-center gap-1"
-                  >
-                    <Check className="w-3.5 h-3.5" />
-                    <span>Save Alias</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setAddingAlias(false);
-                      setNewAliasDraft('');
-                    }}
-                    className="px-2.5 py-1.5 bg-gray-100 text-gray-600 font-semibold rounded-lg"
-                  >
-                    Cancel
-                  </button>
-                </form>
-              )}
-            </div>
-
-            <div className="p-3.5 bg-white rounded-2xl border border-gray-200/80 space-y-2 text-xs">
-              <div className="flex items-center justify-between gap-2 flex-wrap">
-                <div className="flex items-center gap-1.5">
-                  <Barcode className="w-4 h-4 text-slate-500" />
-                  <span className="font-bold text-gray-700">UDI / GTIN (Product ID):</span>
-                  <span className="font-mono font-bold text-gray-900 bg-gray-100 px-2 py-0.5 rounded">
-                    {supply.productId || 'Not linked'}
-                  </span>
-                </div>
-
-                {canEditProductId && !editingProductId && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setProductIdDraft(supply.productId || '');
-                      setEditingProductId(true);
-                    }}
-                    className="text-[#0078D4] hover:underline font-bold"
-                  >
-                    {supply.productId ? 'Edit GTIN' : '+ Link UDI GTIN'}
-                  </button>
-                )}
-              </div>
-
-              {canEditProductId && editingProductId && (
-                <form
-                  onSubmit={handleSaveProductId}
-                  className="flex items-center gap-2 flex-wrap pt-2 border-t border-gray-100"
-                >
-                  <input
-                    type="text"
-                    autoFocus
-                    value={productIdDraft}
-                    onChange={(e) => setProductIdDraft(e.target.value)}
-                    placeholder="Scan or enter 14-digit (01) GTIN Product ID..."
-                    className="flex-1 min-w-[200px] px-3 py-1.5 bg-gray-50 border border-gray-200 rounded-lg font-mono text-xs focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#0078D4]"
-                  />
-                  <button
-                    type="submit"
-                    className="px-3 py-1.5 bg-[#0078D4] text-white font-bold rounded-lg flex items-center gap-1"
-                  >
-                    <Check className="w-3.5 h-3.5" />
-                    <span>Save GTIN</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setEditingProductId(false)}
-                    className="px-2.5 py-1.5 bg-gray-100 text-gray-600 font-semibold rounded-lg"
-                  >
-                    Cancel
-                  </button>
-                </form>
-              )}
-            </div>
-
+            {/* CLINICAL NOTES */}
             {supply.notes && (
-              <div className="p-3.5 bg-white rounded-2xl text-xs text-gray-600 border border-gray-200/80">
+              <div className="p-3 bg-white rounded-2xl text-xs text-gray-600 border border-gray-200/80">
                 <span className="font-bold text-gray-800">Clinical Notes: </span>
                 {supply.notes}
               </div>
             )}
 
-            {/* LOCATION VERIFICATION & ORDERING CONTROLS */}
-            <div className="space-y-2.5">
-              <div className="flex items-center justify-between">
-                <span className="text-[11px] font-bold uppercase tracking-wider text-gray-500">
+            {/* 4. LOCATION VERIFICATION */}
+            {activeLocations.length > 0 && (
+              <div className="space-y-2">
+                <span className="block text-[11px] font-bold uppercase tracking-wider text-gray-500">
                   Location Verification &amp; Ordering Controls
                 </span>
-                {canManageLocations && (
-                  <button
-                    type="button"
-                    onClick={handleOpenAddLocation}
-                    className="text-xs font-bold text-[#0078D4] hover:text-[#106EBE] flex items-center gap-1"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    <span>Add Another Location</span>
-                  </button>
-                )}
-              </div>
 
-              {activeLocations.length === 0 ? (
-                <p className="text-xs text-gray-500 italic">
-                  No active locations to verify or modify.
-                </p>
-              ) : (
-                <div className="space-y-2.5">
+                <div className="space-y-2">
                   {activeLocations.map((loc, index) => {
                     const tokens = getDynamicBreadcrumbTokens(loc);
                     const formattedAddress = formatDynamicAddress(loc);
@@ -1217,7 +1293,7 @@ export const ProductDetailView: React.FC<ProductDetailViewProps> = ({
                     return (
                       <div
                         key={loc.id}
-                        className="p-4 bg-white rounded-2xl border border-gray-200/80 space-y-3"
+                        className="p-3.5 bg-white rounded-2xl border border-gray-200/80 space-y-2.5"
                       >
                         <div className="flex items-center justify-between gap-2 flex-wrap">
                           <span className="text-xs font-extrabold text-gray-900">
@@ -1327,78 +1403,12 @@ export const ProductDetailView: React.FC<ProductDetailViewProps> = ({
                     );
                   })}
                 </div>
-              )}
-            </div>
-
-            {/* SUPPLY LIFECYCLE & AVAILABILITY STATUS (Moved below Location Verification) */}
-            {canManageLocations && (
-              <div className="p-3.5 bg-white rounded-2xl border border-indigo-200/80 space-y-2.5 text-xs">
-                <div className="font-bold text-gray-800 flex items-center justify-between gap-2 flex-wrap">
-                  <span className="flex items-center gap-1.5">
-                    <ArrowRightLeft className="w-4 h-4 text-indigo-600" />
-                    Supply Lifecycle &amp; Availability Status
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => openSubstitutes('lifecycle')}
-                    className="text-[11px] font-bold text-indigo-700 hover:underline"
-                  >
-                    Manage Substitutes / Web Search →
-                  </button>
-                </div>
-
-                <div className="grid grid-cols-3 gap-2">
-                  {(
-                    [
-                      { id: 'active', label: 'Active' },
-                      { id: 'backorder', label: 'Backordered' },
-                    ] as { id: LifecycleStatus; label: string }[]
-                  ).map((opt) => {
-                    const isSelected = !supply.isArchived && lifecycle === opt.id;
-                    return (
-                      <button
-                        key={opt.id}
-                        type="button"
-                        onClick={() => {
-                          if (supply.isArchived) {
-                            setSupplyArchived(supply.catalogNo, false, 'manual_item');
-                          }
-                          setSupplyLifecycle(supply.catalogNo, opt.id);
-                        }}
-                        className={`p-2 rounded-xl border text-center font-bold text-[11px] transition ${
-                          isSelected
-                            ? opt.id === 'active'
-                              ? 'bg-emerald-600 text-white border-emerald-600'
-                              : 'bg-amber-500 text-white border-amber-500'
-                            : 'bg-gray-50 hover:bg-gray-100 text-gray-700 border-gray-200'
-                        }`}
-                      >
-                        {opt.label}
-                      </button>
-                    );
-                  })}
-
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setSupplyArchived(supply.catalogNo, !supply.isArchived, 'manual_item')
-                    }
-                    className={`p-2 rounded-xl border text-center font-bold text-[11px] transition flex items-center justify-center gap-1 ${
-                      supply.isArchived
-                        ? 'bg-slate-800 text-white border-slate-800'
-                        : 'bg-gray-50 hover:bg-gray-100 text-gray-700 border-gray-200'
-                    }`}
-                  >
-                    <Archive className="w-3.5 h-3.5" />
-                    <span>Archived</span>
-                  </button>
-                </div>
               </div>
             )}
 
-            {/* HISTORICAL & PHYSICIAN USAGE (Moved below Location Verification; Last Received replaces Rec. Par) */}
+            {/* 5. HISTORICAL & PHYSICIAN USAGE */}
             {usageHistory && (
-              <div className="p-4 bg-white rounded-2xl border border-blue-200/80 space-y-3 text-xs">
+              <div className="p-3.5 bg-white rounded-2xl border border-blue-200/80 space-y-2.5 text-xs">
                 <div className="flex items-center justify-between gap-2 flex-wrap">
                   <span className="font-extrabold text-gray-900 flex items-center gap-1.5">
                     <Activity className="w-4 h-4 text-[#0078D4]" />

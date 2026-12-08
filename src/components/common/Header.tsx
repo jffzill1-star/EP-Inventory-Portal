@@ -43,6 +43,8 @@ export const Header: React.FC<HeaderProps> = ({
   const [qrModalOpen, setQrModalOpen] = useState(false);
 
   const canPreviewRoles = assignedRole === 'Administrator';
+  const canBrowseStorage =
+    activeRole === 'Inventory Coordinator' || activeRole === 'Administrator';
   const canAccessAdmin =
     activeRole === 'Inventory Coordinator' || activeRole === 'Administrator';
 
@@ -94,13 +96,17 @@ export const Header: React.FC<HeaderProps> = ({
       icon: ClipboardList,
       active: currentView === 'inventory' || currentView === 'inventory-unlocated',
     },
-    {
-      id: 'browse',
-      label: 'Browse Storage',
-      desc: 'Area → Cart → Shelf hierarchy',
-      icon: Boxes,
-      active: currentView === 'browse',
-    },
+    ...(canBrowseStorage
+      ? [
+          {
+            id: 'browse' as const,
+            label: 'Browse Storage',
+            desc: 'Area → Cart → Shelf hierarchy',
+            icon: Boxes,
+            active: currentView === 'browse',
+          },
+        ]
+      : []),
     {
       id: 'map',
       label: 'Floor Map',
