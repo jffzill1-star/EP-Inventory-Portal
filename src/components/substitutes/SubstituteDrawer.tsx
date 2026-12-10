@@ -179,7 +179,10 @@ export const SubstituteDrawer: React.FC<SubstituteDrawerProps> = ({
       targetManufacturer: matchedSupply?.manufacturer || manualExternalMfg.trim() || undefined,
       isTargetInCatalog: inCatalog,
       relationType,
-      bidirectional: relationType === 'permanent_successor' ? false : bidirectional,
+      bidirectional:
+        relationType === 'permanent_successor' || relationType === 'backup_only'
+          ? false
+          : bidirectional,
       clinicalNotes: clinicalNotes.trim() || undefined,
     });
 
@@ -439,14 +442,29 @@ export const SubstituteDrawer: React.FC<SubstituteDrawerProps> = ({
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                 <select
                   value={relationType}
-                  onChange={(e) =>
-                    setRelationType(e.target.value as SubstituteRelationType)
-                  }
+                  onChange={(e) => {
+                    const nextType = e.target.value as SubstituteRelationType;
+                    setRelationType(nextType);
+                    if (nextType === 'backup_only' || nextType === 'permanent_successor') {
+                      setBidirectional(false);
+                    } else {
+                      setBidirectional(true);
+                    }
+                  }}
                   className="px-3 py-2 bg-white border border-gray-200 rounded-xl text-xs font-semibold"
                 >
-                  <option value="direct_equivalent">Direct 1:1 Clinical Swap</option>
-                  <option value="conditional_swap">Conditional Swap (Verify Specs/MD)</option>
-                  <option value="permanent_successor">Permanent Discontinued Successor</option>
+                  <option value="direct_equivalent">
+                    Type 1: Interchangeable (Regularly Stocked)
+                  </option>
+                  <option value="backup_only">
+                    Type 2: Backup Sub (Backorder Only)
+                  </option>
+                  <option value="conditional_swap">
+                    Type 1B: Conditional Swap (Verify Specs/MD)
+                  </option>
+                  <option value="permanent_successor">
+                    Permanent Discontinued Successor
+                  </option>
                 </select>
 
                 <input
@@ -458,7 +476,17 @@ export const SubstituteDrawer: React.FC<SubstituteDrawerProps> = ({
                 />
               </div>
 
-              {relationType !== 'permanent_successor' && (
+              {relationType === 'backup_only' && (
+                <div className="p-2.5 rounded-xl bg-slate-100 border border-slate-200 text-[11px] text-slate-700">
+                  <strong>Backup Sub (Backorder Only):</strong> Not kept in regular stock. Stays
+                  quiet in Huddle, burn, and forecast reports until{' '}
+                  <span className="font-mono font-bold">{supply.catalogNo}</span> is marked{' '}
+                  <strong>Backordered</strong>, automatically activating this backup until the
+                  primary returns to stock.
+                </div>
+              )}
+
+              {relationType !== 'permanent_successor' && relationType !== 'backup_only' && (
                 <label className="flex items-center gap-2 text-gray-700 cursor-pointer">
                   <input
                     type="checkbox"
@@ -466,7 +494,7 @@ export const SubstituteDrawer: React.FC<SubstituteDrawerProps> = ({
                     onChange={(e) => setBidirectional(e.target.checked)}
                     className="rounded border-gray-300 text-[#0078D4]"
                   />
-                  <span>Bidirectional swap (works both ways during backorders)</span>
+                  <span>Bidirectional interchangeable swap (both regularly stocked)</span>
                 </label>
               )}
 
@@ -545,6 +573,10 @@ export const SubstituteDrawer: React.FC<SubstituteDrawerProps> = ({
                                     className={`text-[10px] font-extrabold uppercase px-2 py-0.5 rounded-full ${
                                       link.relationType === 'permanent_successor'
                                         ? 'bg-indigo-100 text-indigo-800'
+                                        : link.relationType === 'backup_only'
+                                        ? supply.lifecycleStatus === 'backorder'
+                                          ? 'bg-amber-100 text-amber-900'
+                                          : 'bg-slate-200 text-slate-700'
                                         : link.relationType === 'direct_equivalent'
                                         ? 'bg-emerald-100 text-emerald-800'
                                         : 'bg-amber-100 text-amber-800'
@@ -552,8 +584,12 @@ export const SubstituteDrawer: React.FC<SubstituteDrawerProps> = ({
                                   >
                                     {link.relationType === 'permanent_successor'
                                       ? 'Official Replacement'
+                                      : link.relationType === 'backup_only'
+                                      ? supply.lifecycleStatus === 'backorder'
+                                        ? 'Backup Sub · Active (Primary Backordered)'
+                                        : 'Backup Sub (Backorder Only)'
                                       : link.relationType === 'direct_equivalent'
-                                      ? 'Approved 1:1 Swap'
+                                      ? 'Interchangeable (Regular Stock)'
                                       : 'Conditional Swap'}
                                   </span>
                                   {!resolvedSupply && (

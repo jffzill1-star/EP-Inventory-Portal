@@ -21,10 +21,14 @@ import {
   Calendar,
   FlaskConical,
   Sparkles,
+  Info,
+  ChevronRight,
 } from 'lucide-react';
 import { useInventory } from '../../context/InventoryContext';
 import { getStockStatus, searchSupplies } from '../../utils/inventoryLogic';
 import { formatDynamicAddress } from '../../utils/locationFormatter';
+import { getBackupSubStatus } from '../../utils/substituteHelpers';
+import { PhysicianTransactionsModal } from '../common/PhysicianTransactionsModal';
 
 interface InventoryListViewProps {
   onOpenProduct: (catalogNo: string) => void;
@@ -56,7 +60,7 @@ interface SortRule {
   dir: 'asc' | 'desc';
 }
 
-type PhysicianTimeframe = 'all' | '7' | '30' | '60' | '90' | 'custom';
+type PhysicianTimeframe = 'all' | '7' | '30' | '60' | '90' | '365' | 'custom';
 
 interface PhysicianItemUsage {
   usedQty: number;
@@ -129,6 +133,7 @@ export const InventoryListView: React.FC<InventoryListViewProps> = ({
   const {
     supplies,
     locations,
+    substituteLinks,
     analyticsState,
     activeRole,
     updateSupply,
@@ -192,6 +197,11 @@ export const InventoryListView: React.FC<InventoryListViewProps> = ({
 
   const [selectionMode, setSelectionMode] = useState(false);
   const [selectedCatalogs, setSelectedCatalogs] = useState<Set<string>>(new Set());
+  const [showCardLegend, setShowCardLegend] = useState(false);
+  const [mdModalTarget, setMdModalTarget] = useState<{
+    physicianName: string;
+    catalogNo: string;
+  } | null>(null);
 
   // Sync persisted filter & sort state on every change
   useEffect(() => {
@@ -302,6 +312,46 @@ export const InventoryListView: React.FC<InventoryListViewProps> = ({
     return map;
   }, [locations]);
 
+  // Compute earliest date in imported analytics history for the "All Time (since YYYY-MM-DD)" label
+  const earliestDataDate = useMemo(() => {
+    let earliest: string | undefined;
+    const consider = (iso?: string) => {
+      if (!iso || !/^\d{4}-\d{2}-\d{2}$/.test(iso)) return;
+      if (!earliest || iso < earliest) earliest = iso;
+    };
+    for (const rollup of analyticsState.transactionRollups || []) {
+      consider(rollup.date);
+    }
+    if (!earliest) {
+      for (const m of Object.values(analyticsState.monthlyUsageRollups || {})) {
+        if (m.month && /^\d{4}-\d{2}$/.test(m.month)) {
+          consider(`${m.month}-01`);
+        }
+      }
+    }
+    if (!earliest) {
+      Object.values(analyticsState.usagePacing || {}).forEach((rec) => {
+        consider(rec.dateFirstAdded);
+      });
+    }
+    return earliest;
+  }, [
+    analyticsState.transactionRollups,
+    analyticsState.monthlyUsageRollups,
+    analyticsState.usagePacing,
+  ]);
+
+  const activeTimeframeShortLabel = useMemo(() => {
+    if (physicianTimeframe === 'all') return 'All Time';
+    if (physicianTimeframe === 'custom') {
+      if (customStartDate || customEndDate) {
+        return `${customStartDate || 'Start'}–${customEndDate || 'Now'}`;
+      }
+      return 'Custom';
+    }
+    return `${physicianTimeframe}d`;
+  }, [physicianTimeframe, customStartDate, customEndDate]);
+
   // Compute active date bounds for the Physician Timeframe filter
   const { minDateIso, maxDateIso } = useMemo(() => {
     if (selectedPhysician === 'all' || physicianTimeframe === 'all') {
@@ -325,15 +375,22 @@ export const InventoryListView: React.FC<InventoryListViewProps> = ({
     };
   }, [selectedPhysician, physicianTimeframe, customStartDate, customEndDate]);
 
-  // Collect all available physicians + overall total usage + filtered usage for selected physician
-  const { availablePhysicians, selectedPhysicianUsageByCat, totalUsageByCat } = useMemo(() => {
+  // Collect all available physicians + cumulative department usage (all-time & active timeframe) + selected physician usage
+  const {
+    availablePhysicians,
+    selectedPhysicianUsageByCat,
+    totalUsageByCat,
+    periodDeptUsageByCat,
+  } = useMemo(() => {
     const docSet = new Set<string>();
     const selectedDocMap = new Map<string, PhysicianItemUsage>();
-    const overallMap = new Map<string, { totalUsage: number; lastDate?: string }>();
+    const pacingMap = new Map<string, { totalUsage: number; lastDate?: string }>();
+    const txAllTimeMap = new Map<string, { totalUsage: number; lastDate?: string }>();
+    const txPeriodMap = new Map<string, number>();
 
     Object.entries(analyticsState.usagePacing || {}).forEach(([catKey, rec]) => {
       const upper = catKey.trim().toUpperCase();
-      overallMap.set(upper, {
+      pacingMap.set(upper, {
         totalUsage: rec.totalUsage || 0,
         lastDate: rec.lastDateUsed,
       });
@@ -371,16 +428,23 @@ export const InventoryListView: React.FC<InventoryListViewProps> = ({
       selectedPhysician !== 'all' ? selectedPhysician.trim().toLowerCase() : '';
 
     for (const rollup of analyticsState.transactionRollups || []) {
+      const inRange = isDateInRange(rollup.date);
+
       Object.entries(rollup.items || {}).forEach(([catKey, metrics]) => {
         const upper = catKey.trim().toUpperCase();
         const txQty = (metrics.used || 0) + (metrics.wasteAttempted || 0);
         if (txQty <= 0) return;
-        const curr = overallMap.get(upper) || { totalUsage: 0, lastDate: undefined };
-        curr.totalUsage = Math.max(curr.totalUsage, txQty);
-        if (!curr.lastDate || rollup.date > curr.lastDate) {
-          curr.lastDate = rollup.date;
+
+        const currAll = txAllTimeMap.get(upper) || { totalUsage: 0, lastDate: undefined };
+        currAll.totalUsage += txQty;
+        if (!currAll.lastDate || rollup.date > currAll.lastDate) {
+          currAll.lastDate = rollup.date;
         }
-        overallMap.set(upper, curr);
+        txAllTimeMap.set(upper, currAll);
+
+        if (inRange) {
+          txPeriodMap.set(upper, (txPeriodMap.get(upper) || 0) + txQty);
+        }
       });
 
       for (const cluster of rollup.physicianClusters || []) {
@@ -391,7 +455,7 @@ export const InventoryListView: React.FC<InventoryListViewProps> = ({
         if (
           selectedDocLower &&
           docName.toLowerCase() === selectedDocLower &&
-          isDateInRange(rollup.date)
+          inRange
         ) {
           Object.entries(cluster.catalogCounts || {}).forEach(([cat, count]) => {
             if (count > 0) {
@@ -417,15 +481,47 @@ export const InventoryListView: React.FC<InventoryListViewProps> = ({
       }
     }
 
+    // Merge all-time department totals without double-counting overlapping pacing & transaction reports
+    const overallMap = new Map<string, { totalUsage: number; lastDate?: string }>();
+    const allCats = new Set<string>([
+      ...pacingMap.keys(),
+      ...txAllTimeMap.keys(),
+      ...selectedDocMap.keys(),
+    ]);
+    allCats.forEach((upper) => {
+      const p = pacingMap.get(upper);
+      const t = txAllTimeMap.get(upper);
+      const d = selectedDocMap.get(upper);
+      const bestTotal = Math.max(p?.totalUsage || 0, t?.totalUsage || 0, d?.totalQty || 0);
+      let latest = p?.lastDate;
+      if (t?.lastDate && (!latest || t.lastDate > latest)) latest = t.lastDate;
+      if (d?.lastDate && (!latest || d.lastDate > latest)) latest = d.lastDate;
+      overallMap.set(upper, { totalUsage: bestTotal, lastDate: latest });
+    });
+
+    // Period-aligned department usage for the active timeframe (guarantees Dept Usage >= MD Usage)
+    const periodMap = new Map<string, number>();
+    const isAllTime = physicianTimeframe === 'all';
+    allCats.forEach((upper) => {
+      const docQty = selectedDocMap.get(upper)?.totalQty || 0;
+      if (isAllTime) {
+        periodMap.set(upper, Math.max(overallMap.get(upper)?.totalUsage || 0, docQty));
+      } else {
+        periodMap.set(upper, Math.max(txPeriodMap.get(upper) || 0, docQty));
+      }
+    });
+
     return {
       availablePhysicians: Array.from(docSet).sort((a, b) => a.localeCompare(b)),
       selectedPhysicianUsageByCat: selectedDocMap,
       totalUsageByCat: overallMap,
+      periodDeptUsageByCat: periodMap,
     };
   }, [
     analyticsState.transactionRollups,
     analyticsState.usagePacing,
     selectedPhysician,
+    physicianTimeframe,
     minDateIso,
     maxDateIso,
   ]);
@@ -821,7 +917,21 @@ export const InventoryListView: React.FC<InventoryListViewProps> = ({
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 flex-wrap">
+          <button
+            type="button"
+            onClick={() => setShowCardLegend((prev) => !prev)}
+            aria-expanded={showCardLegend}
+            title="View Card Legend & metric definitions"
+            className={`px-2.5 py-1 rounded-full text-xs font-bold border transition flex items-center gap-1.5 ${
+              showCardLegend
+                ? 'bg-indigo-600 text-white border-indigo-600'
+                : 'bg-white text-gray-700 border-gray-200 hover:bg-gray-50 hover:border-indigo-300'
+            }`}
+          >
+            <Info className="w-3.5 h-3.5" />
+            <span>Card Legend</span>
+          </button>
           {canManageLocations && (
             <button
               type="button"
@@ -846,11 +956,94 @@ export const InventoryListView: React.FC<InventoryListViewProps> = ({
               </span>
             </button>
           )}
-          <span className="text-xs font-bold px-3 py-1 rounded-full bg-blue-50 text-[#0078D4] border border-blue-100">
+          <span className="text-xs font-bold px-3 py-1 rounded-full bg-blue-50 text-[#0078D4] border border-blue-100 tabular-nums">
             Showing {filteredAndSortedSupplies.length}
           </span>
         </div>
       </div>
+
+      {/* Interactive Card Legend Popover */}
+      {showCardLegend && (
+        <div className="bg-slate-50 border border-slate-200 rounded-2xl p-4 shadow-xs space-y-3 text-xs text-slate-700">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 font-bold text-slate-900">
+              <Info className="w-4 h-4 text-indigo-600" />
+              <span>Inventory Card Legend &amp; Metric Definitions</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowCardLegend(false)}
+              className="p-1 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-200/70 transition"
+              aria-label="Close card legend"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <div className="bg-white rounded-xl p-3 border border-slate-200/80 space-y-1.5">
+              <div className="text-[11px] font-extrabold uppercase tracking-wider text-indigo-700">
+                Usage &amp; Date Scope
+              </div>
+              <p>
+                <strong className="text-slate-900">MD Usage (Period):</strong> Units used or
+                opened-attempted by the selected physician during the active timeframe.{' '}
+                <span className="text-indigo-700 font-semibold">Click the badge</span> to inspect
+                chronological Transaction Details &amp; Clinical Encounters.
+              </p>
+              <p>
+                <strong className="text-slate-900">Last Used by MD:</strong> Most recent procedure
+                date the selected physician scanned this item within the active timeframe.
+              </p>
+              <p>
+                <strong className="text-slate-900">Dept Usage (Period):</strong> Cumulative
+                department-wide consumption across all physicians over the same timeframe
+                {earliestDataDate
+                  ? ` (All Time covers history since ${earliestDataDate})`
+                  : ''}
+                .
+              </p>
+            </div>
+
+            <div className="bg-white rounded-xl p-3 border border-slate-200/80 space-y-1.5">
+              <div className="text-[11px] font-extrabold uppercase tracking-wider text-slate-600">
+                Badges &amp; Bottom Quick-Action Icons
+              </div>
+              <p>
+                <strong className="text-slate-900">Backup Sub:</strong> Type 2 backorder-only
+                alternate. Excluded from Huddle, Watchlist, Burn &amp; Forecast alerts unless its
+                linked primary item is marked <em>Backorder</em>.
+              </p>
+              <div className="grid grid-cols-2 gap-1.5 pt-1 text-[11px]">
+                <span className="inline-flex items-center gap-1.5">
+                  <MapPinOff className="w-3.5 h-3.5 text-slate-600 shrink-0" />
+                  <span>No EP Location / Trial / Cath</span>
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <Truck className="w-3.5 h-3.5 text-slate-600 shrink-0" />
+                  <span>Trunk Stock (Rep)</span>
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <FlaskConical className="w-3.5 h-3.5 text-purple-600 shrink-0" />
+                  <span>Research / Trial</span>
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <Ban className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                  <span>Non-Billable SKU</span>
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <Archive className="w-3.5 h-3.5 text-red-600 shrink-0" />
+                  <span>Archive / Restore</span>
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <MapPin className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                  <span>Assign Storage Location</span>
+                </span>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Contextual Bulk Action Bar */}
       {canManageLocations && selectionMode && selectedCatalogs.size > 0 && (
@@ -1256,11 +1449,16 @@ export const InventoryListView: React.FC<InventoryListViewProps> = ({
                     aria-label="Physician usage timeframe"
                     className="pl-8 pr-3 py-1.5 bg-white border border-indigo-200 rounded-xl text-xs font-bold text-indigo-900 focus:outline-none focus:ring-2 focus:ring-[#0078D4]"
                   >
-                    <option value="all">Timeframe: All Time</option>
+                    <option value="all">
+                      {earliestDataDate
+                        ? `Timeframe: All Time (since ${earliestDataDate})`
+                        : 'Timeframe: All Time'}
+                    </option>
                     <option value="7">Last 7 Days</option>
                     <option value="30">Last 30 Days</option>
                     <option value="60">Last 60 Days</option>
                     <option value="90">Last 90 Days</option>
+                    <option value="365">Last 365 Days</option>
                     <option value="custom">Custom Date Range</option>
                   </select>
                 </div>
@@ -1296,7 +1494,7 @@ export const InventoryListView: React.FC<InventoryListViewProps> = ({
             </div>
 
             {physicianSummary && (
-              <div className="pt-2 border-t border-indigo-200/70 flex items-center gap-4 flex-wrap text-indigo-950">
+              <div className="pt-2 border-t border-indigo-200/70 flex items-center gap-4 flex-wrap text-indigo-950 tabular-nums">
                 <span>
                   Physician: <strong>{selectedPhysician}</strong>
                 </span>
@@ -1304,7 +1502,7 @@ export const InventoryListView: React.FC<InventoryListViewProps> = ({
                   SKUs Used/Attempted: <strong>{physicianSummary.skuCount}</strong>
                 </span>
                 <span>
-                  Total Units: <strong>{physicianSummary.totalUnits}</strong>
+                  Total Units ({activeTimeframeShortLabel}): <strong>{physicianSummary.totalUnits}</strong>
                 </span>
                 <span>
                   Est. Cost: <strong>{formatCurrency(physicianSummary.estSpend)}</strong>
@@ -1361,6 +1559,8 @@ export const InventoryListView: React.FC<InventoryListViewProps> = ({
                 ? selectedPhysicianUsageByCat.get(catUpper) || null
                 : null;
             const overallStats = totalUsageByCat.get(catUpper);
+            const periodDeptUsage = periodDeptUsageByCat.get(catUpper) ?? overallStats?.totalUsage ?? 0;
+            const backupStatus = getBackupSubStatus(supply.catalogNo, supplies, substituteLinks);
 
             return (
               <div
@@ -1373,10 +1573,12 @@ export const InventoryListView: React.FC<InventoryListViewProps> = ({
                     toggleSelectItem(supply.catalogNo);
                   }
                 }}
-                className={`bg-white rounded-2xl p-4 border shadow-xs transition space-y-3 select-none ${
+                className={`rounded-2xl p-4 border shadow-xs transition space-y-3 select-none ${
                   isSelected
                     ? 'border-[#0078D4] ring-2 ring-[#0078D4]/25 bg-blue-50/30'
-                    : 'border-gray-200/80 hover:border-blue-300'
+                    : backupStatus.isBackupSub && !backupStatus.isActiveForReporting
+                      ? 'bg-slate-50/50 border-slate-200/90 hover:border-blue-300'
+                      : 'bg-white border-gray-200/80 hover:border-blue-300'
                 }`}
               >
                 <div className="flex items-start justify-between gap-3">
@@ -1404,6 +1606,36 @@ export const InventoryListView: React.FC<InventoryListViewProps> = ({
                         <span className="font-mono text-xs font-bold text-[#0078D4] bg-blue-50 px-2 py-0.5 rounded">
                           {supply.catalogNo}
                         </span>
+                        {backupStatus.isBackupSub && (
+                          <span
+                            className={`text-[10px] font-bold px-2 py-0.5 rounded-full border inline-flex items-center gap-1 ${
+                              backupStatus.isActiveForReporting
+                                ? 'bg-amber-50 text-amber-800 border-amber-200'
+                                : 'bg-slate-100 text-slate-600 border-slate-200'
+                            }`}
+                          >
+                            <span>
+                              {backupStatus.isActiveForReporting
+                                ? 'Backup Sub · Active'
+                                : 'Backup Sub'}
+                            </span>
+                            {backupStatus.primaryItems[0] && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleOpenProductWithScrollSave(
+                                    backupStatus.primaryItems[0].catalogNo
+                                  );
+                                }}
+                                className="underline font-mono text-[#0078D4] hover:text-blue-800"
+                                title={`Open primary item ${backupStatus.primaryItems[0].catalogNo}`}
+                              >
+                                → {backupStatus.primaryItems[0].catalogNo}
+                              </button>
+                            )}
+                          </span>
+                        )}
                         {supply.isResearch && (
                           <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-purple-100 text-purple-800 border border-purple-200 inline-flex items-center gap-1">
                             <FlaskConical className="w-2.5 h-2.5" />
@@ -1442,30 +1674,46 @@ export const InventoryListView: React.FC<InventoryListViewProps> = ({
                         {supply.description}
                       </h2>
 
-                      {/* Physician Usage Strip (Date + Used/Attempted + Total Usage) */}
+                      {/* Physician & Department Usage Strip (Clickable MD Usage → Transactions & Encounters) */}
                       {docStats && (
-                        <div className="mt-1.5 flex items-center gap-2 flex-wrap text-[11px]">
-                          <span className="px-2 py-0.5 rounded-md bg-indigo-50 text-indigo-800 border border-indigo-200 font-bold">
-                            MD Usage: {docStats.totalQty}
-                            {docStats.attemptedQty > 0
-                              ? ` (${docStats.usedQty} used, ${docStats.attemptedQty} attempted)`
-                              : ''}
-                          </span>
-                          <span className="text-gray-600 font-mono">
-                            Date: <strong>{docStats.lastDate || '—'}</strong>
-                          </span>
-                          {overallStats && (
-                            <span className="text-gray-500">
-                              Total Item Usage: <strong>{overallStats.totalUsage}</strong>
+                        <div className="mt-1.5 flex items-center gap-x-3 gap-y-1 flex-wrap text-[11px] tabular-nums">
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setMdModalTarget({
+                                physicianName: selectedPhysician,
+                                catalogNo: supply.catalogNo,
+                              });
+                            }}
+                            title="Inspect physician transaction history & clinical encounters"
+                            className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md bg-indigo-50 hover:bg-indigo-100 text-indigo-800 border border-indigo-200 hover:border-indigo-300 font-bold transition cursor-pointer"
+                          >
+                            <span>
+                              MD Usage ({activeTimeframeShortLabel}): {docStats.totalQty}
+                              {docStats.attemptedQty > 0
+                                ? ` (${docStats.usedQty} used, ${docStats.attemptedQty} attempted)`
+                                : ''}
                             </span>
-                          )}
+                            <ChevronRight className="w-3 h-3 text-indigo-500" />
+                          </button>
+                          <span className="text-gray-600">
+                            Last Used by MD:{' '}
+                            <strong className="font-mono text-gray-800">
+                              {docStats.lastDate || '—'}
+                            </strong>
+                          </span>
+                          <span className="text-gray-500">
+                            Dept Usage ({activeTimeframeShortLabel}):{' '}
+                            <strong className="text-gray-800">{periodDeptUsage}</strong>
+                          </span>
                         </div>
                       )}
                     </div>
                   </div>
 
                   {/* Stock, Cost & Order Metrics */}
-                  <div className="shrink-0 text-right space-y-1">
+                  <div className="shrink-0 text-right space-y-1 tabular-nums">
                     <span
                       className={`inline-block text-[11px] font-bold px-2.5 py-0.5 rounded-full border ${stock.badgeClass}`}
                     >
@@ -1496,9 +1744,9 @@ export const InventoryListView: React.FC<InventoryListViewProps> = ({
                         <span className="truncate">{formatDynamicAddress(primaryLoc)}</span>
                       </div>
                     ) : (
-                      <span className="text-[11px] text-gray-400">
-                        {overallStats && overallStats.totalUsage > 0
-                          ? `Total Usage: ${overallStats.totalUsage}`
+                      <span className="text-[11px] text-gray-400 tabular-nums">
+                        {!docStats && overallStats && overallStats.totalUsage > 0
+                          ? `All-Time Dept Usage: ${overallStats.totalUsage}`
                           : ''}
                       </span>
                     )}
@@ -1636,6 +1884,19 @@ export const InventoryListView: React.FC<InventoryListViewProps> = ({
           })
         )}
       </div>
+
+      {mdModalTarget && (
+        <PhysicianTransactionsModal
+          physicianName={mdModalTarget.physicianName}
+          initialCatalogNo={mdModalTarget.catalogNo}
+          isOpen={Boolean(mdModalTarget)}
+          onClose={() => setMdModalTarget(null)}
+          onOpenProduct={(cat) => {
+            setMdModalTarget(null);
+            handleOpenProductWithScrollSave(cat);
+          }}
+        />
+      )}
     </div>
   );
 };

@@ -11,6 +11,7 @@ import {
   StockedInstantAddEvent,
   TransactionWasteEvent,
   PhysicianDayCluster,
+  PhysicianTransactionEvent,
   LoanerActivityEvent,
   SmartFilePreview,
   UsagePacingRecord,
@@ -610,6 +611,50 @@ function createEmptyDailyMetrics(): DailyItemTxMetrics {
   };
 }
 
+function parseQSightTimeAndTimestamp(
+  dateIso: string,
+  rawDate: string,
+  rawTime?: string
+): { time?: string; timestampMs?: number } {
+  const combined = `${rawTime || ''} ${rawDate || ''}`.trim();
+  // Match 12-hour or 24-hour clock times in combined Date+Time columns:
+  // e.g. "12/7/2026 8:15:22 AM", "12/07/2026 08:15 PM", "2026-12-07 14:32:05",
+  // "2026-12-07T08:15:22.000Z", "8:15 a.m."
+  const timeMatch = combined.match(
+    /(?:^|[\sT])(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?\s*(a\.?m\.?|p\.?m\.?)?(?:Z|[+-]\d{2}:?\d{2})?(?:\b|$)/i
+  );
+  if (!timeMatch) return {};
+
+  let hours = parseInt(timeMatch[1], 10);
+  const mins = parseInt(timeMatch[2], 10);
+  const secs = timeMatch[3] ? parseInt(timeMatch[3], 10) : 0;
+  const meridiemRaw = timeMatch[4]?.replace(/\./g, '').toUpperCase();
+
+  if (meridiemRaw === 'PM' && hours < 12) hours += 12;
+  if (meridiemRaw === 'AM' && hours === 12) hours = 0;
+
+  if (hours < 0 || hours > 23 || mins < 0 || mins > 59 || secs < 0 || secs > 59) {
+    return {};
+  }
+
+  const hh = String(hours).padStart(2, '0');
+  const mm = String(mins).padStart(2, '0');
+  const ss = String(secs).padStart(2, '0');
+  const timeStr = timeMatch[3] ? `${hh}:${mm}:${ss}` : `${hh}:${mm}`;
+  const dt = new Date(`${dateIso}T${hh}:${mm}:${ss}`);
+  const timestampMs = !Number.isNaN(dt.getTime()) ? dt.getTime() : undefined;
+  return { time: timeStr, timestampMs };
+}
+
+function isClinicalPhysicianTx(txLower: string): boolean {
+  return (
+    txLower === 'used - patient procedure' ||
+    txLower === 'opened - attempted to use' ||
+    txLower === 'discarded - damaged' ||
+    txLower === 'opened - not used'
+  );
+}
+
 export function parseTransactionDetailCSV(
   csvText: string,
   supplies: Supply[],
@@ -649,12 +694,45 @@ export function parseTransactionDetailCSV(
   }
 
   const rawHeaders = rows[0].map((h) => h.replace(/^\uFEFF/, '').trim().toLowerCase());
-  const dateIdx = findCol(rawHeaders, ['date']);
+  const dateIdx = findCol(rawHeaders, [
+    'date/time',
+    'transaction date/time',
+    'date & time',
+    'date',
+    'transaction date',
+    'tx date',
+    'trans. date',
+  ]);
+  const timeIdx = findCol(rawHeaders, ['transaction time', 'scan time', 'time'], [dateIdx]);
   const catIdx = findCol(rawHeaders, ['catalog no.', 'catalog no', 'catalog']);
   const descIdx = findCol(rawHeaders, ['description']);
   const lotIdx = findCol(rawHeaders, ['lot no', 'lot']);
   const txTypeIdx = findCol(rawHeaders, ['transaction type']);
   const physicianIdx = findCol(rawHeaders, ['lead physician', 'physician']);
+  const techIdx = findCol(
+    rawHeaders,
+    [
+      'user name',
+      'user full name',
+      'user id',
+      'user',
+      'operator',
+      'scanned by',
+      'entered by',
+      'performed by',
+      'created by',
+      'employee',
+      'tech',
+      'clinician',
+      'staff',
+    ],
+    [physicianIdx]
+  );
+  const roomIdx = findCol(
+    rawHeaders,
+    ['procedure room', 'room', 'lab', 'sub-location', 'sublocation', 'location', 'dept location'],
+    [dateIdx, catIdx, descIdx, txTypeIdx, physicianIdx, techIdx]
+  );
   const qtyIdx = findCol(rawHeaders, ['quantity (ea)', 'quantity', 'qty']);
   const parIdx = findCol(rawHeaders, ['current par level', 'par level', 'par']);
   const postQtyIdx = findCol(rawHeaders, ['qty post-transaction', 'post-transaction']);
@@ -696,7 +774,9 @@ export function parseTransactionDetailCSV(
   const monthlyArchiveRows: Record<string, ArchivedTxRow[]> = {};
 
   const rollupByDate = new Map<string, DailyTransactionRollup>();
+  const existingEventIdsByDate = new Map<string, Set<string>>();
   for (const r of existingRollups) {
+    const clonedEvents = (r.physicianEvents || []).map((e) => ({ ...e }));
     rollupByDate.set(r.date, {
       ...r,
       items: { ...r.items },
@@ -706,8 +786,10 @@ export function parseTransactionDetailCSV(
         ...c,
         catalogCounts: { ...c.catalogCounts },
       })),
+      physicianEvents: clonedEvents,
       loanerEvents: [...r.loanerEvents],
     });
+    existingEventIdsByDate.set(r.date, new Set(clonedEvents.map((e) => e.id)));
   }
 
   const monthlyMap = new Map<string, MonthlyUsageRollup>();
@@ -769,6 +851,7 @@ export function parseTransactionDetailCSV(
   for (let i = 1; i < rows.length; i++) {
     const cols = rows[i];
     const rawDate = (cols[dateIdx] || '').trim();
+    const rawTime = timeIdx !== -1 ? (cols[timeIdx] || '').trim() : '';
     const catalogNo = (cols[catIdx] || '').trim();
     const txTypeRaw = (cols[txTypeIdx] || '').trim();
 
@@ -786,7 +869,111 @@ export function parseTransactionDetailCSV(
     const rawFp = `${rawDate}|${catalogNo.toUpperCase()}|${lotNo}|${txTypeRaw}|${qtyRaw}|${postQty ?? ''}`;
     const fpHash = hashFingerprint(rawFp);
 
+    const catKey = catalogNo.toUpperCase();
+    const description = descIdx !== -1 ? (cols[descIdx] || '').trim() : catalogNo;
+    const leadPhysician = physicianIdx !== -1 ? (cols[physicianIdx] || '').trim() : '';
+    const techName = techIdx !== -1 ? (cols[techIdx] || '').trim() : '';
+    const room = roomIdx !== -1 ? (cols[roomIdx] || '').trim() : '';
+    const { time, timestampMs } = parseQSightTimeAndTimestamp(dateIso, rawDate, rawTime);
+    const txLower = txTypeRaw.toLowerCase();
+
+    const upsertPhysicianEvent = (rollup: DailyTransactionRollup): boolean => {
+      if (!leadPhysician || !isClinicalPhysicianTx(txLower)) return false;
+      if (!rollup.physicianEvents) rollup.physicianEvents = [];
+      let evIdSet = existingEventIdsByDate.get(dateIso);
+      if (!evIdSet) {
+        evIdSet = new Set(rollup.physicianEvents.map((e) => e.id));
+        existingEventIdsByDate.set(dateIso, evIdSet);
+      }
+      const evId = `tx-${fpHash}`;
+      if (evIdSet.has(evId)) {
+        // Enrich existing event in place if time, techName, or room was previously missing
+        const existingEv = rollup.physicianEvents.find((e) => e.id === evId);
+        if (existingEv) {
+          let mutated = false;
+          if (!existingEv.time && time) {
+            existingEv.time = time;
+            mutated = true;
+          }
+          if (existingEv.timestampMs === undefined && timestampMs !== undefined) {
+            existingEv.timestampMs = timestampMs;
+            mutated = true;
+          }
+          if (!existingEv.techName && techName) {
+            existingEv.techName = techName;
+            mutated = true;
+          }
+          if (!existingEv.room && room) {
+            existingEv.room = room;
+            mutated = true;
+          }
+          return mutated;
+        }
+        return false;
+      }
+      evIdSet.add(evId);
+      const ev: PhysicianTransactionEvent = {
+        id: evId,
+        date: dateIso,
+        ...(time ? { time } : {}),
+        ...(timestampMs !== undefined ? { timestampMs } : {}),
+        catalogNo: supplyByCat.get(catKey)?.catalogNo || catalogNo,
+        description: description || supplyByCat.get(catKey)?.description || catalogNo,
+        txType: txTypeRaw,
+        qty: absQty,
+        leadPhysician,
+        ...(techName ? { techName } : {}),
+        ...(room ? { room } : {}),
+        ...(lotNo ? { lotNo } : {}),
+      };
+      rollup.physicianEvents.push(ev);
+      return true;
+    };
+
+    const backfillInstantAddMetadata = (rollup: DailyTransactionRollup): boolean => {
+      if (txLower !== 'add - instant add' || !rollup.stockedInstantAdds?.length) return false;
+      const match = rollup.stockedInstantAdds.find(
+        (ia) =>
+          ia.catalogNo.trim().toUpperCase() === catKey &&
+          ia.qty === absQty &&
+          (ia.lotNo || '') === lotNo &&
+          (!ia.time || !ia.techName || !ia.txType)
+      );
+      if (!match) return false;
+      let mutated = false;
+      if (!match.txType && txTypeRaw) {
+        match.txType = txTypeRaw;
+        mutated = true;
+      }
+      if (!match.time && time) {
+        match.time = time;
+        mutated = true;
+      }
+      if (match.timestampMs === undefined && timestampMs !== undefined) {
+        match.timestampMs = timestampMs;
+        mutated = true;
+      }
+      if (!match.techName && techName) {
+        match.techName = techName;
+        mutated = true;
+      }
+      if (!match.room && room) {
+        match.room = room;
+        mutated = true;
+      }
+      return mutated;
+    };
+
     if (fingerprintSet.has(fpHash)) {
+      // Non-destructively backfill timestamps, tech names & Instant-Add details on re-import
+      const existingDay = rollupByDate.get(dateIso);
+      if (existingDay) {
+        const enrichedEvent = upsertPhysicianEvent(existingDay);
+        const enrichedInstant = backfillInstantAddMetadata(existingDay);
+        if (enrichedEvent || enrichedInstant) {
+          touchedDates.add(dateIso);
+        }
+      }
       duplicatesSkipped++;
       continue;
     }
@@ -796,9 +983,6 @@ export function parseTransactionDetailCSV(
     newRowsProcessed++;
     touchedDates.add(dateIso);
 
-    const catKey = catalogNo.toUpperCase();
-    const description = descIdx !== -1 ? (cols[descIdx] || '').trim() : catalogNo;
-    const leadPhysician = physicianIdx !== -1 ? (cols[physicianIdx] || '').trim() : '';
     const txPar = parIdx !== -1 ? parseNumber(cols[parIdx]) : 0;
     const txOnOrder = onOrderIdx !== -1 ? Math.round(parseNumber(cols[onOrderIdx])) : undefined;
 
@@ -808,10 +992,14 @@ export function parseTransactionDetailCSV(
     }
     monthlyArchiveRows[monthKey].push({
       d: dateIso,
+      ...(time ? { tm: time } : {}),
       c: catKey,
+      ...(description && description !== catalogNo ? { ds: description.slice(0, 80) } : {}),
       q: absQty,
       t: txTypeRaw,
       ...(leadPhysician ? { p: leadPhysician } : {}),
+      ...(techName ? { u: techName } : {}),
+      ...(room ? { r: room } : {}),
       ...(lotNo ? { l: lotNo } : {}),
       f: fpHash,
     });
@@ -825,11 +1013,16 @@ export function parseTransactionDetailCSV(
         stockedInstantAdds: [],
         wasteEvents: [],
         physicianClusters: [],
+        physicianEvents: [],
         loanerEvents: [],
       };
       rollupByDate.set(dateIso, dayRollup);
+      existingEventIdsByDate.set(dateIso, new Set());
     }
     dayRollup.rowCount++;
+
+    // Record granular physician transaction event for Hybrid Encounter Engine
+    upsertPhysicianEvent(dayRollup);
 
     const supply = supplyByCat.get(catKey);
     const unitPrice = supply?.unitCost ?? lotSummaries[catKey]?.unitPrice ?? 0;
@@ -849,8 +1042,6 @@ export function parseTransactionDetailCSV(
     const metrics = dayRollup.items[catKey];
     if (txOnOrder !== undefined) metrics.lastQtyOnOrder = txOnOrder;
     if (postQty !== undefined) metrics.lastQtyPostTx = postQty;
-
-    const txLower = txTypeRaw.toLowerCase();
 
     if (txLower === 'used - patient procedure') {
       metrics.used += absQty;
@@ -877,6 +1068,11 @@ export function parseTransactionDetailCSV(
         stockedInstantAddsCount++;
         dayRollup.stockedInstantAdds.push({
           date: dateIso,
+          ...(time ? { time } : {}),
+          ...(timestampMs !== undefined ? { timestampMs } : {}),
+          txType: txTypeRaw,
+          ...(techName ? { techName } : {}),
+          ...(room ? { room } : {}),
           catalogNo,
           description,
           qty: absQty,

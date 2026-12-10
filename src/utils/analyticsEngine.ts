@@ -3,9 +3,21 @@ import {
   SupplyLocation,
   AnalyticsState,
   TransactionWasteEvent,
+  SubstituteLink,
 } from '../types/inventory';
 import { getStockStatus } from './inventoryLogic';
 import { formatDynamicAddress } from './locationFormatter';
+import { getSuppressedBackupCatalogSet } from './substituteHelpers';
+import { isVirtualBundleCatalog } from './qsightAnalyticsParsers';
+import {
+  buildAllPhysicianEncounters,
+  classifySingleUseAnchor,
+  formatClockTime,
+  getAnchorClassLabel,
+  isMappingOrReturnPatch,
+  isTransseptalItem,
+  isUsedPatientProcedure,
+} from './physicianEncounterEngine';
 
 export type BurnHorizon = '5d' | '30d' | '60d' | '90d';
 
@@ -34,6 +46,8 @@ export interface WatchlistItem {
   totalUsage: number;
   avgDailyBurn: number;
   daysOfSupply?: number;
+  periodSpend?: number;
+  impactScore?: number;
   isUnprotected: boolean;
   reason: string;
 }
@@ -103,6 +117,30 @@ export interface RgBundleMismatch {
   deviceCount: number;
   bundleCount: number;
   note: string;
+}
+
+export type RgAuditCategory =
+  | 'pppr_mismatch'
+  | 'dual_ablation'
+  | 'dual_anchor'
+  | 'transseptal_no_ice'
+  | 'ablation_no_patches';
+
+export interface RgAuditFinding {
+  id: string;
+  category: RgAuditCategory;
+  severity: 'high' | 'warning';
+  date: string;
+  startTime?: string;
+  endTime?: string;
+  startMs?: number;
+  leadPhysician: string;
+  encounterId?: string;
+  title: string;
+  detail: string;
+  badgeText: string;
+  involvedCatalogs: string[];
+  isDayFallback?: boolean;
 }
 
 export interface GhostLotItem {
@@ -190,6 +228,7 @@ export interface AnalyticsReportBundle {
   staleBackorders: StaleBackorderItem[];
   wasteEvents: EnrichedWasteEvent[];
   rgBundleMismatches: RgBundleMismatch[];
+  rgAuditFindings: RgAuditFinding[];
   stockedInstantAdds: AnalyticsState['transactionRollups'][number]['stockedInstantAdds'];
   ghostLots: GhostLotItem[];
   unreturnedLoaners: LoanerSummaryItem[];
@@ -216,10 +255,24 @@ function getSupplyUnitCost(
 }
 
 function isUnder50PctPar(s: Supply): boolean {
-  if (s.nonBillable || s.isTrunkStock) return false;
+  if (s.nonBillable || s.isTrunkStock || s.hasNoLocation) return false;
   const par = s.parLevel ?? 0;
   if (par <= 0) return false;
   return (s.quantityOnHand || 0) <= par * 0.5;
+}
+
+/**
+ * Excludes virtual per-procedure SKUs, No-Location items (Cath Lab / IR borrowed,
+ * research, trial, virtual billing), trunk stock, and non-billable items from
+ * physical EP restock alert queues (Watchlist, Morning Huddle, Par Drift).
+ */
+function isExcludedFromPhysicalRestockAlerts(s: Supply): boolean {
+  return Boolean(
+    s.nonBillable ||
+      s.isTrunkStock ||
+      s.hasNoLocation ||
+      isVirtualBundleCatalog(s.catalogNo, s.description)
+  );
 }
 
 export function toShortSupplyName(description: string, fallbackCatalogNo: string): string {
@@ -238,8 +291,10 @@ export function computeAnalyticsReports(
   analytics: AnalyticsState,
   globalFilter: 'all' | 'case_stoppers' | 'rg_critical' = 'all',
   pullHorizonDays: 30 | 60 | 90 = 60,
-  burnHorizon: BurnHorizon = '5d'
+  burnHorizon: BurnHorizon = '5d',
+  substituteLinks: SubstituteLink[] = []
 ): AnalyticsReportBundle {
+  const suppressedBackups = getSuppressedBackupCatalogSet(supplies, substituteLinks);
   const activeSupplies = supplies.filter((s) => !s.isArchived);
   const supplyByCat = new Map<string, Supply>();
   activeSupplies.forEach((s) => supplyByCat.set(s.catalogNo.trim().toUpperCase(), s));
@@ -427,6 +482,17 @@ export function computeAnalyticsReports(
   const heatMapDates = sortedRollups.slice(-5).map((r) => r.date);
   const activeDaySpan = Math.max(1, sortedRollups.length);
 
+  // 45-day cutoff for Revenue Guardian Pre-Audit
+  const rgCutoffDate = new Date(today);
+  rgCutoffDate.setDate(rgCutoffDate.getDate() - 45);
+  const rgCutoffIso = `${rgCutoffDate.getFullYear()}-${String(rgCutoffDate.getMonth() + 1).padStart(
+    2,
+    '0'
+  )}-${String(rgCutoffDate.getDate()).padStart(2, '0')}`;
+
+  // Verified active burn strictly from Transaction Detail rollups (never inflated by multi-year pacing totals)
+  const recentBurnByCat = new Map<string, number>();
+  // Burn map used for heatmap (includes pacing fallback ONLY with explicit 90d divisor in heatmap)
   const burnByCat = new Map<string, number>();
   const dayBurnMap = new Map<string, Map<string, { used: number; isAdj: boolean }>>();
   const coUsageCounts = new Map<string, Map<string, number>>();
@@ -465,6 +531,7 @@ export function computeAnalyticsReports(
       const effectiveBurn = m.used + (m.wasteAttempted || 0);
 
       if (effectiveBurn > 0) {
+        recentBurnByCat.set(catKey, (recentBurnByCat.get(catKey) || 0) + effectiveBurn);
         burnByCat.set(catKey, (burnByCat.get(catKey) || 0) + effectiveBurn);
       }
 
@@ -579,46 +646,237 @@ export function computeAnalyticsReports(
         }
       }
 
-      let watchmanDevices = 0;
-      let ppprBundles = 0;
-      Object.entries(cluster.catalogCounts).forEach(([c, qty]) => {
-        const upper = c.toUpperCase();
-        const desc = (supplyByCat.get(upper)?.description || '').toUpperCase();
-        if (upper.includes('WATCHMAN') || desc.includes('WATCHMAN')) {
-          if (upper.includes('PERPROC') || upper.includes('PPPR') || desc.includes('PER PROCEDURE')) {
-            ppprBundles += qty;
-          } else {
-            watchmanDevices += qty;
+      // Legacy Watchman PPPR mismatch summary (retained for compatibility)
+      if (day.date >= rgCutoffIso) {
+        let watchmanDevices = 0;
+        let ppprBundles = 0;
+        Object.entries(cluster.catalogCounts).forEach(([c, qty]) => {
+          const upper = c.toUpperCase();
+          const desc = (supplyByCat.get(upper)?.description || '').toUpperCase();
+          if (upper.includes('WATCHMAN') || desc.includes('WATCHMAN')) {
+            if (
+              upper.includes('PERPROC') ||
+              upper.includes('PPPR') ||
+              desc.includes('PER PROCEDURE') ||
+              desc.includes('TRU PROC')
+            ) {
+              ppprBundles += qty;
+            } else {
+              watchmanDevices += qty;
+            }
           }
-        }
-      });
-
-      if (watchmanDevices > 0 && watchmanDevices !== ppprBundles) {
-        rgBundleMismatches.push({
-          date: day.date,
-          leadPhysician: doc,
-          deviceCount: watchmanDevices,
-          bundleCount: ppprBundles,
-          note: `${watchmanDevices} Watchman device(s) scanned vs ${ppprBundles} PPPR bundle charge(s).`,
         });
+
+        if (watchmanDevices > 0 && watchmanDevices !== ppprBundles) {
+          rgBundleMismatches.push({
+            date: day.date,
+            leadPhysician: doc,
+            deviceCount: watchmanDevices,
+            bundleCount: ppprBundles,
+            note: `${watchmanDevices} Watchman device(s) scanned vs ${ppprBundles} PPPR bundle charge(s).`,
+          });
+        }
       }
     }
   }
 
-  Object.entries(analytics.usagePacing || {}).forEach(([catKey, rec]) => {
-    const upper = catKey.trim().toUpperCase();
-    const sup = supplyByCat.get(upper);
-    if (!sup || !matchesGlobal(sup)) return;
-    if (!burnByCat.has(upper) && rec.totalUsage > 0) {
-      burnByCat.set(upper, rec.totalUsage);
+  // Sort legacy RG bundle mismatches & stocked Instant-Adds newest first
+  rgBundleMismatches.sort((a, b) => b.date.localeCompare(a.date));
+  stockedInstantAdds.sort((a, b) => {
+    const dCmp = b.date.localeCompare(a.date);
+    if (dCmp !== 0) return dCmp;
+    return (b.timestampMs ?? 0) - (a.timestampMs ?? 0);
+  });
+
+  // Encounter-based Revenue Guardian Pre-Audit (strictly last 45 days, newest first)
+  const rgAuditFindings: RgAuditFinding[] = [];
+  const recent45dRollups = sortedRollups.filter((r) => r.date >= rgCutoffIso);
+  const allRecentEncounters = buildAllPhysicianEncounters(recent45dRollups, activeSupplies);
+
+  for (const enc of allRecentEncounters) {
+    const usedEvents = enc.events.filter((e) => isUsedPatientProcedure(e.txType));
+    if (usedEvents.length === 0) continue;
+
+    // 1. Watchman Device vs. PPPR / Per-Procedure Bundle Charge
+    let watchmanDevices = 0;
+    let ppprBundles = 0;
+    const watchmanCats = new Set<string>();
+    for (const ev of usedEvents) {
+      const upper = ev.catalogNo.trim().toUpperCase();
+      const desc = (ev.description || supplyByCat.get(upper)?.description || '').toUpperCase();
+      const qty = ev.qty || 1;
+      if (upper.includes('WATCHMAN') || desc.includes('WATCHMAN')) {
+        watchmanCats.add(ev.catalogNo);
+        if (
+          upper.includes('PERPROC') ||
+          upper.includes('PPPR') ||
+          desc.includes('PER PROCEDURE') ||
+          desc.includes('TRU PROC')
+        ) {
+          ppprBundles += qty;
+        } else if (!desc.includes('ACCESS') && !desc.includes('DELIVERY')) {
+          watchmanDevices += qty;
+        }
+      }
     }
+    if (watchmanDevices > 0 && watchmanDevices !== ppprBundles) {
+      rgAuditFindings.push({
+        id: `rg-pppr-${enc.id}`,
+        category: 'pppr_mismatch',
+        severity: 'high',
+        date: enc.date,
+        startTime: enc.startTime,
+        endTime: enc.endTime,
+        startMs: enc.startMs,
+        leadPhysician: enc.leadPhysician,
+        encounterId: enc.id,
+        title: 'Watchman / PPPR Bundle Mismatch',
+        detail: `${watchmanDevices} Watchman implant(s) used vs. ${ppprBundles} PPPR per-procedure bundle charge(s).`,
+        badgeText: `Device: ${watchmanDevices} | PPPR: ${ppprBundles}`,
+        involvedCatalogs: Array.from(watchmanCats),
+        isDayFallback: enc.isDayFallback,
+      });
+    }
+
+    // Group Used single-use anchors in this encounter by class
+    const anchorsByClass = new Map<
+      'ablation_catheter' | 'ice_catheter' | 'generator' | 'laao_device',
+      typeof usedEvents
+    >();
+    let anyIceInEncounter = false;
+    const transseptalUsed: typeof usedEvents = [];
+    let anyPatchInEncounter = false;
+
+    for (const ev of enc.events) {
+      const upper = ev.catalogNo.trim().toUpperCase();
+      const sup = supplyByCat.get(upper);
+      const desc = ev.description || sup?.description;
+      const cls = classifySingleUseAnchor(ev.catalogNo, desc, sup?.category);
+
+      if (cls === 'ice_catheter') {
+        anyIceInEncounter = true;
+      }
+      if (isMappingOrReturnPatch(ev.catalogNo, desc, sup?.category)) {
+        anyPatchInEncounter = true;
+      }
+
+      if (isUsedPatientProcedure(ev.txType)) {
+        if (cls) {
+          const list = anchorsByClass.get(cls) || [];
+          list.push(ev);
+          anchorsByClass.set(cls, list);
+        }
+        if (isTransseptalItem(ev.catalogNo, desc, sup?.category)) {
+          transseptalUsed.push(ev);
+        }
+      }
+    }
+
+    // 2. Dual Ablation Catheters (2+ Used - Patient Procedure in same encounter)
+    const ablationUsed = anchorsByClass.get('ablation_catheter') || [];
+    const totalAblationQty = ablationUsed.reduce((sum, e) => sum + (e.qty || 1), 0);
+    if (totalAblationQty >= 2) {
+      const cats = Array.from(new Set(ablationUsed.map((e) => e.catalogNo)));
+      rgAuditFindings.push({
+        id: `rg-dual-abl-${enc.id}`,
+        category: 'dual_ablation',
+        severity: 'high',
+        date: enc.date,
+        startTime: enc.startTime,
+        endTime: enc.endTime,
+        startMs: enc.startMs,
+        leadPhysician: enc.leadPhysician,
+        encounterId: enc.id,
+        title: 'Multiple Ablation Catheters Marked Used',
+        detail: `${totalAblationQty} ablation catheters marked Used in the same encounter (${cats.join(', ')}) — verify if second catheter should be Discarded/Attempted or split into a separate case.`,
+        badgeText: `${totalAblationQty} Ablation Used`,
+        involvedCatalogs: cats,
+        isDayFallback: enc.isDayFallback,
+      });
+    }
+
+    // 3. Dual Single-Use Anchors (2+ ICE, Generator, or LAAO marked Used in same encounter)
+    for (const cls of ['ice_catheter', 'generator', 'laao_device'] as const) {
+      const list = anchorsByClass.get(cls) || [];
+      const totalQty = list.reduce((sum, e) => sum + (e.qty || 1), 0);
+      if (totalQty >= 2) {
+        const cats = Array.from(new Set(list.map((e) => e.catalogNo)));
+        const label = getAnchorClassLabel(cls);
+        rgAuditFindings.push({
+          id: `rg-dual-${cls}-${enc.id}`,
+          category: 'dual_anchor',
+          severity: 'high',
+          date: enc.date,
+          startTime: enc.startTime,
+          endTime: enc.endTime,
+          startMs: enc.startMs,
+          leadPhysician: enc.leadPhysician,
+          encounterId: enc.id,
+          title: `Multiple ${label}s Marked Used`,
+          detail: `${totalQty} ${label} units marked Used in one encounter (${cats.join(', ')}) — verify double-scan vs. wasted/attempted unit status.`,
+          badgeText: `${totalQty} ${label}`,
+          involvedCatalogs: cats,
+          isDayFallback: enc.isDayFallback,
+        });
+      }
+    }
+
+    // 4. Transseptal Needle or Sheath without ICE Catheter
+    if (transseptalUsed.length > 0 && !anyIceInEncounter) {
+      const cats = Array.from(new Set(transseptalUsed.map((e) => e.catalogNo)));
+      rgAuditFindings.push({
+        id: `rg-tsp-no-ice-${enc.id}`,
+        category: 'transseptal_no_ice',
+        severity: 'warning',
+        date: enc.date,
+        startTime: enc.startTime,
+        endTime: enc.endTime,
+        startMs: enc.startMs,
+        leadPhysician: enc.leadPhysician,
+        encounterId: enc.id,
+        title: 'Transseptal Access Without ICE Catheter',
+        detail: `Transseptal needle/sheath (${cats.slice(0, 3).join(', ')}) scanned with no ICE catheter captured in this encounter — verify missed ICE charge.`,
+        badgeText: 'Missing ICE',
+        involvedCatalogs: cats,
+        isDayFallback: enc.isDayFallback,
+      });
+    }
+
+    // 5. Ablation Catheter without Mapping or Return Patches
+    if (totalAblationQty > 0 && !anyPatchInEncounter) {
+      const cats = Array.from(new Set(ablationUsed.map((e) => e.catalogNo)));
+      const timeLabel = enc.startTime ? ` (${formatClockTime(enc.startTime)})` : '';
+      rgAuditFindings.push({
+        id: `rg-abl-no-patch-${enc.id}`,
+        category: 'ablation_no_patches',
+        severity: 'warning',
+        date: enc.date,
+        startTime: enc.startTime,
+        endTime: enc.endTime,
+        startMs: enc.startMs,
+        leadPhysician: enc.leadPhysician,
+        encounterId: enc.id,
+        title: 'Ablation Catheter Without Mapping / Return Patches',
+        detail: `Ablation catheter (${cats.join(', ')}) used${timeLabel} with no mapping reference or grounding/return patches scanned in this encounter.`,
+        badgeText: 'Missing Patches',
+        involvedCatalogs: cats,
+        isDayFallback: enc.isDayFallback,
+      });
+    }
+  }
+
+  rgAuditFindings.sort((a, b) => {
+    const dCmp = b.date.localeCompare(a.date);
+    if (dCmp !== 0) return dCmp;
+    return (b.startMs ?? 0) - (a.startMs ?? 0);
   });
 
   const horizonMultiplier =
     burnHorizon === '30d' ? 30 : burnHorizon === '60d' ? 60 : burnHorizon === '90d' ? 90 : 5;
 
   const heatMapRows: HeatMapItemRow[] = [];
-  burnByCat.forEach((totalBurn, catKey) => {
+  recentBurnByCat.forEach((totalBurn, catKey) => {
+    if (suppressedBackups.has(catKey)) return;
     const supply = supplyByCat.get(catKey);
     if (!supply) return;
 
@@ -678,53 +936,68 @@ export function computeAnalyticsReports(
 
   heatMapRows.sort((a, b) => b.periodBurnEst - a.periodBurnEst || b.totalBurn - a.totalBurn);
 
-  const highUsageWatch: WatchlistItem[] = [];
+  // High-Low Usage & Exposure Watchlist (strictly backed by verified recent Transaction Detail burn)
+  const highUsageCandidates: {
+    supply: Supply;
+    totalUsage: number;
+    avgDailyBurn: number;
+    daysOfSupply?: number;
+    periodSpend: number;
+    isUnprotected: boolean;
+    onOrder: number;
+  }[] = [];
   const lowUsageWatch: WatchlistItem[] = [];
   const staleCutoff = new Date(today);
   staleCutoff.setDate(staleCutoff.getDate() - 60);
 
   for (const s of filteredSupplies) {
-    if (s.nonBillable) continue;
+    // Exclude virtual SKUs, No-Location (Cath Lab/IR borrowed, trial, research), trunk stock, and non-billable items
+    if (isExcludedFromPhysicalRestockAlerts(s)) continue;
     const key = s.catalogNo.trim().toUpperCase();
-    const totalUsage = burnByCat.get(key) || 0;
-    if (totalUsage <= 0) continue;
+    // Exclude dormant Type 2 Backup Subs unless linked primary is on backorder
+    if (suppressedBackups.has(key)) continue;
 
-    const avgDailyBurn = Number((totalUsage / activeDaySpan).toFixed(2));
+    const recentUsage = recentBurnByCat.get(key) || 0;
+    const unitCost = getSupplyUnitCost(s, analytics);
+    const avgDailyBurn = recentUsage > 0 ? Number((recentUsage / activeDaySpan).toFixed(2)) : 0;
     const daysOfSupply =
       avgDailyBurn > 0
         ? Number(((s.quantityOnHand || 0) / avgDailyBurn).toFixed(1))
         : undefined;
     const onOrder = s.quantityOnOrder || 0;
     const par = s.parLevel || 0;
+    const periodSpend = Number((recentUsage * unitCost).toFixed(2));
     const isUnprotected =
       !s.isTrunkStock &&
       onOrder === 0 &&
       ((par > 0 && s.quantityOnHand <= par) ||
         (daysOfSupply !== undefined && daysOfSupply <= 7));
 
-    if (totalUsage >= 5 || avgDailyBurn >= 0.35) {
-      if (s.isTrunkStock) continue;
-
-      const atStockoutRisk =
+    // High Usage strictly requires verified active recent burn (> 0)
+    if (
+      recentUsage > 0 &&
+      !s.isTrunkStock &&
+      (recentUsage >= 3 || avgDailyBurn >= 0.25 || periodSpend >= 1500)
+    ) {
+      const atExposureOrHighImpact =
         isUnprotected ||
-        (daysOfSupply !== undefined && daysOfSupply <= 7) ||
-        (par > 0 && s.quantityOnHand <= par);
+        (daysOfSupply !== undefined && daysOfSupply <= 14) ||
+        (par > 0 && s.quantityOnHand <= par) ||
+        recentUsage >= 5 ||
+        periodSpend >= 2000;
 
-      if (atStockoutRisk) {
-        const runwayLabel =
-          daysOfSupply !== undefined ? `${daysOfSupply}d runway` : `OH: ${s.quantityOnHand}`;
-        highUsageWatch.push({
+      if (atExposureOrHighImpact) {
+        highUsageCandidates.push({
           supply: s,
-          totalUsage,
+          totalUsage: recentUsage,
           avgDailyBurn,
           daysOfSupply,
+          periodSpend,
           isUnprotected,
-          reason: isUnprotected
-            ? `${runwayLabel} • 0 on order (${avgDailyBurn}/d)`
-            : `${runwayLabel} • ${onOrder} on order (${avgDailyBurn}/d)`,
+          onOrder,
         });
       }
-    } else if ((s.quantityOnHand || 0) > 0) {
+    } else if ((s.quantityOnHand || 0) > 0 && !s.isTrunkStock) {
       const lotRec = analytics.lotSummaries?.[key];
       const pacingRec = analytics.usagePacing?.[key];
       let expiringSoon = false;
@@ -745,39 +1018,78 @@ export function computeAnalyticsReports(
       }
 
       if (expiringSoon || staleUsage) {
+        const burnLabel = recentUsage > 0 ? `${avgDailyBurn}/d` : '0 recent burn';
         lowUsageWatch.push({
           supply: s,
-          totalUsage,
+          totalUsage: recentUsage,
           avgDailyBurn,
           daysOfSupply,
+          periodSpend,
           isUnprotected: false,
           reason: expiringSoon
-            ? `Slow burn (${avgDailyBurn}/d) • Exp ${lotRec?.soonestExpiration}`
-            : `Slow burn (${avgDailyBurn}/d) • Last used ${lastUsedStr?.slice(0, 10)}`,
+            ? `Slow burn (${burnLabel}) • Exp ${lotRec?.soonestExpiration}`
+            : `Slow burn (${burnLabel}) • Last used ${lastUsedStr?.slice(0, 10)}`,
         });
       }
     }
   }
 
+  // Combined Volume + Spend Impact + Low Days of Supply (DoS) ranking score
+  const maxRecentVol = Math.max(1, ...highUsageCandidates.map((c) => c.totalUsage));
+  const maxRecentSpend = Math.max(1, ...highUsageCandidates.map((c) => c.periodSpend));
+
+  const highUsageWatch: WatchlistItem[] = highUsageCandidates.map((c) => {
+    const volNorm = c.totalUsage / maxRecentVol;
+    const spendNorm = c.periodSpend / maxRecentSpend;
+    const dos = c.daysOfSupply ?? 999;
+    const dosUrgency =
+      dos <= 3 ? 1.0 : dos <= 7 ? 0.8 : dos <= 14 ? 0.55 : dos <= 30 ? 0.25 : 0.1;
+    const unprotectedBonus = c.isUnprotected ? 0.15 : 0;
+    const impactScore = Number(
+      ((volNorm * 0.35 + spendNorm * 0.35 + dosUrgency * 0.3 + unprotectedBonus) * 100).toFixed(1)
+    );
+
+    const dosLabel =
+      c.daysOfSupply !== undefined ? `${c.daysOfSupply}d DoS` : `OH: ${c.supply.quantityOnHand}`;
+    const spendLabel =
+      c.periodSpend >= 100
+        ? ` • $${Math.round(c.periodSpend).toLocaleString()} spend`
+        : '';
+    const orderLabel = c.isUnprotected ? '0 on order' : `${c.onOrder} on order`;
+
+    return {
+      supply: c.supply,
+      totalUsage: c.totalUsage,
+      avgDailyBurn: c.avgDailyBurn,
+      daysOfSupply: c.daysOfSupply,
+      periodSpend: c.periodSpend,
+      impactScore,
+      isUnprotected: c.isUnprotected,
+      reason: `${dosLabel} • ${c.totalUsage} ea (${c.avgDailyBurn}/d)${spendLabel} • ${orderLabel}`,
+    };
+  });
+
   highUsageWatch.sort((a, b) => {
-    const aDos = a.daysOfSupply ?? 999;
-    const bDos = b.daysOfSupply ?? 999;
-    if (aDos !== bDos) return aDos - bDos;
-    return b.totalUsage - a.totalUsage;
+    const scoreDiff = (b.impactScore ?? 0) - (a.impactScore ?? 0);
+    if (Math.abs(scoreDiff) > 0.05) return scoreDiff;
+    return (a.daysOfSupply ?? 999) - (b.daysOfSupply ?? 999);
   });
   lowUsageWatch.sort((a, b) => (a.daysOfSupply ?? 999) - (b.daysOfSupply ?? 999));
 
-  const trimmedHighWatch = highUsageWatch.slice(0, 10);
-  const trimmedLowWatch = lowUsageWatch.slice(0, 10);
+  const trimmedHighWatch = highUsageWatch.slice(0, 12);
+  const trimmedLowWatch = lowUsageWatch.slice(0, 12);
   const highLowWatchlist = [...trimmedHighWatch, ...trimmedLowWatch];
 
   const morningHuddleCritical: HuddleCriticalItem[] = [];
   for (const s of filteredSupplies) {
-    if (s.nonBillable || s.isTrunkStock) continue;
+    if (isExcludedFromPhysicalRestockAlerts(s)) continue;
 
     const key = s.catalogNo.trim().toUpperCase();
+    // Exclude dormant Type 2 Backup Subs unless linked primary is on backorder
+    if (suppressedBackups.has(key)) continue;
+
     const unitCost = getSupplyUnitCost(s, analytics);
-    const totalUsage = burnByCat.get(key) || 0;
+    const totalUsage = recentBurnByCat.get(key) || 0;
     const avgDailyBurn = Number((totalUsage / activeDaySpan).toFixed(2));
     const daysOfSupply =
       avgDailyBurn > 0
@@ -803,17 +1115,17 @@ export function computeAnalyticsReports(
     const isHighCost = unitCost >= 100;
     const isHighUse = totalUsage >= 5 || avgDailyBurn >= 0.35;
     const under50Par = isUnder50PctPar(s);
-    const lowRunwayHighCost =
+    const lowDosHighCost =
       (daysOfSupply !== undefined && daysOfSupply <= 5) ||
       under50Par ||
       (s.quantityOnHand || 0) <= 1;
-    const lowRunwayStandard =
+    const lowDosStandard =
       under50Par ||
       (avgDailyBurn >= 0.35 && daysOfSupply !== undefined && daysOfSupply <= 3);
 
     const qualifies = isHighCost
-      ? isHighUse && coUsedWith.length > 0 && linkedPhysicians.length > 0 && lowRunwayHighCost
-      : lowRunwayStandard;
+      ? isHighUse && coUsedWith.length > 0 && linkedPhysicians.length > 0 && lowDosHighCost
+      : lowDosStandard;
 
     if (qualifies) {
       const par = s.parLevel || 0;
@@ -851,6 +1163,7 @@ export function computeAnalyticsReports(
       const itemTotals = new Map<string, number>();
       for (const sess of matchingSessions) {
         Object.entries(sess.catalogCounts).forEach(([c, qty]) => {
+          if (suppressedBackups.has(c.trim().toUpperCase())) return;
           const sup = supplyByCat.get(c);
           if (!sup || sup.nonBillable) return;
           itemTotals.set(c, (itemTotals.get(c) || 0) + qty);
@@ -915,12 +1228,13 @@ export function computeAnalyticsReports(
       : '';
 
   for (const s of filteredSupplies) {
-    if (s.nonBillable || s.isTrunkStock) continue;
+    if (isExcludedFromPhysicalRestockAlerts(s)) continue;
     const key = s.catalogNo.trim().toUpperCase();
+    if (suppressedBackups.has(key)) continue;
     const pacingRec = analytics.usagePacing?.[key];
     const currentPar = s.parLevel ?? pacingRec?.parLevel ?? 0;
-    const totalUsage = burnByCat.get(key) || pacingRec?.totalUsage || 0;
-    const avgDailyBurn = totalUsage / activeDaySpan;
+    const totalUsage = recentBurnByCat.get(key) || 0;
+    const avgDailyBurn = totalUsage > 0 ? totalUsage / activeDaySpan : 0;
 
     let recPar = pacingRec?.recommendedPar;
     if (recPar === undefined && totalUsage > 0) {
@@ -1094,6 +1408,7 @@ export function computeAnalyticsReports(
     staleBackorders,
     wasteEvents,
     rgBundleMismatches,
+    rgAuditFindings,
     stockedInstantAdds,
     ghostLots,
     unreturnedLoaners,

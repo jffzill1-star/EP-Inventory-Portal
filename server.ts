@@ -1,10 +1,11 @@
 import 'dotenv/config';
 import express from 'express';
 import http from 'node:http';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createServer as createViteServer } from 'vite';
-import { GoogleGenAI } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 
 const PORT = Number(process.env.PORT) || 3000;
 const DATA_DIR = path.resolve(process.cwd(), 'data');
@@ -90,8 +91,26 @@ interface GudidLookupResult {
 
 const MAX_GUDID_CACHE_ENTRIES = 2000;
 const MAX_SUBSTITUTE_CACHE_ENTRIES = 500;
+const MAX_LABEL_SCAN_CACHE_ENTRIES = 400;
+const MAX_LABEL_IMAGE_BYTES = 1.5 * 1024 * 1024; // 1.5 MB strict cap
+const ALLOWED_LABEL_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp']);
+const DEFAULT_LABEL_SCAN_MODEL = 'gemini-3.1-flash-lite';
+const DAILY_LABEL_SCAN_LIMIT = Math.max(
+  50,
+  Number(process.env.LABEL_SCAN_DAILY_LIMIT) || 800
+);
+
+interface LabelScanResultData {
+  catalogNo: string;
+  alternateCodes: string[];
+  productName: string;
+  manufacturer: string;
+  lot: string;
+  exp: string;
+}
 
 const gudidCache = new Map<string, GudidLookupResult>();
+const labelScanCache = new Map<string, LabelScanResultData>();
 const substituteSearchCache = new Map<
   string,
   {
@@ -101,6 +120,23 @@ const substituteSearchCache = new Map<
     modelUsed?: string;
   }
 >();
+
+let dailyLabelScanCounter = {
+  dayKey: new Date().toISOString().slice(0, 10),
+  count: 0,
+};
+
+function consumeDailyLabelScanBudget(): boolean {
+  const todayKey = new Date().toISOString().slice(0, 10);
+  if (dailyLabelScanCounter.dayKey !== todayKey) {
+    dailyLabelScanCounter = { dayKey: todayKey, count: 0 };
+  }
+  if (dailyLabelScanCounter.count >= DAILY_LABEL_SCAN_LIMIT) {
+    return false;
+  }
+  dailyLabelScanCounter.count += 1;
+  return true;
+}
 
 function setBoundedCache<K, V>(map: Map<K, V>, key: K, value: V, maxEntries: number) {
   if (map.has(key)) {
@@ -144,6 +180,7 @@ function createSlidingWindowRateLimiter(maxRequests: number, windowMs: number) {
 }
 
 const allowAiSubstituteSearch = createSlidingWindowRateLimiter(12, 60 * 1000);
+const allowLabelScan = createSlidingWindowRateLimiter(12, 60 * 1000);
 const allowBulkGudidEnrich = createSlidingWindowRateLimiter(3, 5 * 60 * 1000);
 
 function getClientRateKey(req: express.Request): string {
@@ -456,7 +493,10 @@ async function startServer() {
       });
     }
 
-    const ai = new GoogleGenAI({ apiKey });
+    const ai = new GoogleGenAI({
+      apiKey,
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    });
 
     const prompt = `EP/Cath Lab supply chain lookup for discontinued device:
 - Vendor: ${manufacturer || 'Unknown'}
@@ -601,6 +641,193 @@ Return ONLY valid JSON (no markdown):
       MAX_SUBSTITUTE_CACHE_ENTRIES
     );
     return res.json(payload);
+  });
+
+  /**
+   * POST /api/scan-label
+   * Fast, free-tier-safe medical package label reader powered by gemini-3.1-flash-lite.
+   * Includes strict payload validation, SHA-256 deduplication cache, per-client throttling,
+   * daily free-tier safety cap, and clean client fallback signaling to on-device OCR.
+   */
+  app.post('/api/scan-label', async (req, res) => {
+    const rawImage = req.body?.imageBase64;
+    const rawMime = req.body?.mimeType;
+
+    if (typeof rawImage !== 'string' || !rawImage.trim()) {
+      return res.status(400).json({ ok: false, error: 'imageBase64 is required.' });
+    }
+
+    let mimeType = typeof rawMime === 'string' ? rawMime.trim().toLowerCase() : 'image/jpeg';
+    let base64Data = rawImage.trim();
+
+    const dataUriMatch = base64Data.match(/^data:([a-z0-9/+.-]+);base64,(.+)$/i);
+    if (dataUriMatch) {
+      mimeType = dataUriMatch[1].toLowerCase();
+      base64Data = dataUriMatch[2];
+    }
+
+    if (!ALLOWED_LABEL_MIMES.has(mimeType)) {
+      return res.status(400).json({
+        ok: false,
+        error: 'Unsupported image MIME type. Only JPEG, PNG, or WebP images are allowed.',
+      });
+    }
+
+    const compactBase64 = base64Data.replace(/\s+/g, '');
+    if (!/^[A-Za-z0-9+/=]+$/.test(compactBase64)) {
+      return res.status(400).json({ ok: false, error: 'Invalid base64 image payload.' });
+    }
+
+    const approxBytes = Math.floor((compactBase64.length * 3) / 4);
+    if (approxBytes > MAX_LABEL_IMAGE_BYTES) {
+      return res.status(413).json({
+        ok: false,
+        error: 'Label image exceeds 1.5 MB limit.',
+      });
+    }
+
+    const imageHash = crypto.createHash('sha256').update(compactBase64).digest('hex');
+    const cached = labelScanCache.get(imageHash);
+    if (cached) {
+      return res.json({
+        ok: true,
+        cached: true,
+        modelUsed: 'cache',
+        data: cached,
+      });
+    }
+
+    const apiKey = process.env.GEMINI_API_KEY || process.env.API_KEY;
+    if (!apiKey) {
+      return res.json({
+        ok: false,
+        fallbackToLocalOcr: true,
+        reason: 'no_api_key',
+      });
+    }
+
+    if (!allowLabelScan(getClientRateKey(req))) {
+      return res.json({
+        ok: false,
+        fallbackToLocalOcr: true,
+        reason: 'rate_limited',
+      });
+    }
+
+    if (!consumeDailyLabelScanBudget()) {
+      return res.json({
+        ok: false,
+        fallbackToLocalOcr: true,
+        reason: 'daily_cap_reached',
+      });
+    }
+
+    const modelName = (process.env.GEMINI_LABEL_MODEL || DEFAULT_LABEL_SCAN_MODEL).trim();
+    const ai = new GoogleGenAI({
+      apiKey,
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    });
+
+    try {
+      const response = await withTimeout(
+        ai.models.generateContent({
+          model: modelName,
+          contents: [
+            {
+              inlineData: {
+                mimeType,
+                data: compactBase64,
+              },
+            },
+            {
+              text: 'Read this medical device package label carefully. Extract the exact REF / Catalog / Model number (prioritize the code printed next to REF, CAT, Catalog, Model, or Reorder No), any other visible catalog/UPN/GTIN codes in alternateCodes, a concise productName, manufacturer, LOT number, and expiration date (YYYY-MM-DD or MM/YYYY). Return empty strings if not clearly readable—never guess or invent codes.',
+            },
+          ],
+          config: {
+            thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+            temperature: 0,
+            maxOutputTokens: 256,
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                catalogNo: {
+                  type: Type.STRING,
+                  description: 'Primary REF / Catalog / Model number printed on the package',
+                },
+                alternateCodes: {
+                  type: Type.ARRAY,
+                  items: { type: Type.STRING },
+                  description: 'Other printed catalog, model, UPN, or GTIN codes on the label',
+                },
+                productName: {
+                  type: Type.STRING,
+                  description: 'Concise device name or description printed on the label',
+                },
+                manufacturer: {
+                  type: Type.STRING,
+                  description: 'Manufacturer or brand name if printed',
+                },
+                lot: {
+                  type: Type.STRING,
+                  description: 'LOT / batch number if visible',
+                },
+                exp: {
+                  type: Type.STRING,
+                  description: 'Expiration / Use By date if visible',
+                },
+              },
+              required: ['catalogNo', 'alternateCodes', 'productName'],
+            },
+          },
+        }),
+        7500,
+        `${modelName} label scan`
+      );
+
+      const rawText = (response.text || '').trim();
+      const parsed = JSON.parse(rawText) as Partial<LabelScanResultData>;
+
+      const cleanStr = (v: unknown, maxLen = 120) =>
+        typeof v === 'string' ? v.trim().replace(/\s+/g, ' ').slice(0, maxLen) : '';
+
+      const alternateCodes = Array.isArray(parsed.alternateCodes)
+        ? parsed.alternateCodes
+            .map((c) => cleanStr(c, 48))
+            .filter((c) => c.length >= 3)
+            .slice(0, 8)
+        : [];
+
+      const resultData: LabelScanResultData = {
+        catalogNo: cleanStr(parsed.catalogNo, 48),
+        alternateCodes,
+        productName: cleanStr(parsed.productName, 140),
+        manufacturer: cleanStr(parsed.manufacturer, 80),
+        lot: cleanStr(parsed.lot, 48),
+        exp: cleanStr(parsed.exp, 32),
+      };
+
+      setBoundedCache(labelScanCache, imageHash, resultData, MAX_LABEL_SCAN_CACHE_ENTRIES);
+
+      return res.json({
+        ok: true,
+        cached: false,
+        modelUsed: modelName,
+        data: resultData,
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.warn('Label scan AI failover to local OCR:', msg);
+      const isQuota =
+        msg.includes('429') ||
+        msg.includes('RESOURCE_EXHAUSTED') ||
+        msg.toLowerCase().includes('quota');
+      return res.json({
+        ok: false,
+        fallbackToLocalOcr: true,
+        reason: isQuota ? 'quota_exhausted' : 'service_unavailable',
+      });
+    }
   });
 
   const httpServer = http.createServer(app);

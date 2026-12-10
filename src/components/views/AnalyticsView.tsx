@@ -34,8 +34,11 @@ import {
   computeAnalyticsReports,
   BurnHorizon,
   EnrichedWasteEvent,
+  RgAuditCategory,
   toShortSupplyName,
 } from '../../utils/analyticsEngine';
+import { formatClockTime } from '../../utils/physicianEncounterEngine';
+import { PhysicianTransactionsModal } from '../common/PhysicianTransactionsModal';
 import { CostComparisonReport } from './CostComparisonReport';
 
 interface AnalyticsViewProps {
@@ -161,42 +164,42 @@ function getReportGuide(
     if (huddleFilter === 'critical') {
       return {
         title: 'Huddle Critical Items — Guide & Data Logic',
-        subtitle: 'High-risk supplies facing near-term stockout or steep par deficits.',
+        subtitle: 'High-risk supplies facing low Days of Supply (DoS) or steep par deficits.',
         howToUse: [
           'Review these top-priority items first during huddle; if On Hand is tight, verify approved substitutes or alert the Coordinator.',
-          'Use the runway badge (days left) and paired-item list to see what else in a case could be impacted.',
+          'Use the Days of Supply (DoS) badge and paired-item list to see what else in a case could be impacted.',
         ],
         howDerived: [
-          'Calculates Daily Burn = Total Effective Burn (Used + Attempted Waste) ÷ Active Transaction Days, and Runway = On Hand ÷ Daily Burn.',
-          'High-cost items ($100+) qualify when high-burn, paired in cases, physician-linked, AND at <= 5 days runway, <= 50% par, or <= 1 On Hand.',
-          'Standard items (<$100) qualify when <= 50% of Par Level or <= 3 days runway. Non-billable and rep-supplied trunk stock are excluded.',
+          'Calculates Daily Burn = Total Effective Burn (Used + Attempted Waste) ÷ Active Transaction Days, and Days of Supply (DoS) = On Hand ÷ Daily Burn.',
+          'High-cost items ($100+) qualify when high-burn, paired in cases, physician-linked, AND at <= 5 Days of Supply (DoS), <= 50% par, or <= 1 On Hand.',
+          'Standard items (<$100) qualify when <= 50% of Par Level or <= 3 Days of Supply (DoS). Non-billable, rep-supplied trunk stock, and inactive Backup Subs are excluded.',
         ],
       };
     }
     if (huddleFilter === 'watchlist') {
       return {
         title: 'High-Low Watchlist — Guide & Data Logic',
-        subtitle: 'Separates fast-moving stockout exposure from slow-moving expiration risk.',
+        subtitle: 'Separates high-impact active movers from slow-moving expiration risk.',
         howToUse: [
-          'High Usage tab: Watch for "Unprotected (0 On Order)" badges on fast movers so replenishment is triggered before hitting zero.',
+          'High Usage tab: Watch for "Unprotected (0 On Order)" badges on fast-moving, high-spend, or low-DoS items so replenishment is triggered before hitting zero.',
           'Low Usage tab: Check slow-moving items sitting on shelves with upcoming expirations or 60+ days since last use.',
         ],
         howDerived: [
-          'High Usage filters fast movers (>= 5 total units or >= 0.35/day burn) whose runway is <= 7 days, On Hand <= Par, or 0 On Order (trunk stock excluded).',
+          'High Usage strictly requires verified active recent transaction burn (> 0) and ranks items by combined Burn Volume, Period Spend Impact (Units × Unit Cost), and low Days of Supply (DoS). Inactive Backup Subs and trunk stock are excluded.',
           'Low Usage filters slower movers with On Hand > 0 that either expire within the active pull horizon or have not been used in 60+ days.',
         ],
       };
     }
     return {
       title: 'Morning Huddle Report — Guide & Data Logic',
-      subtitle: '2-minute shift briefing combining MD forecasts, 30d pulls, and low-runway alerts.',
+      subtitle: '2-minute shift briefing combining MD forecasts, 30d pulls, and low Days of Supply (DoS) alerts.',
       howToUse: [
         'Tap any of the 4 top KPI tiles to isolate a single huddle section, or scroll top-to-bottom for the full briefing.',
         'Tap any supply chip or row to jump straight to its storage location, lot dates, and substitutes.',
       ],
       howDerived: [
         'Synthesizes QSight Main Inventory (On Hand, Par, On Order), Lot/Expiration dates, and Transaction Detail procedure usage.',
-        'Automatically excludes archived items, virtual non-billable SKUs, and rep-supplied trunk stock from stockout-predictor alerts.',
+        'Automatically excludes archived items, virtual non-billable SKUs, rep-supplied trunk stock, and dormant Backup Substitutes (until their primary item is marked Backorder).',
       ],
     };
   }
@@ -271,24 +274,25 @@ function getReportGuide(
     if (revenueSubTab === 'rg') {
       return {
         title: 'Revenue Guardian (RG) Pre-Audit — Guide & Data Logic',
-        subtitle: 'Catches missing or mismatched Watchman PPPR bundle charges before billing audit.',
+        subtitle: 'Flags billing and clinical pairing exceptions across reconstructed encounters over the last 45 days.',
         howToUse: [
-          'Review any flagged date and physician in QSight/Revenue Guardian to confirm the PPPR per-procedure bundle was scanned alongside the device.',
+          'Filter by audit rule (Watchman PPPR, Dual Ablation, Dual Anchors, Missing ICE, or Missing Patches) and tap Inspect Encounter to verify every scanned item and timestamp.',
         ],
         howDerived: [
-          'Scans each daily physician procedure cluster in Transaction Detail and compares Watchman implant device counts against PERPROC / PPPR bundle counts.',
+          'Reconstructs physician encounters using 90-minute rolling gaps, clinical anchor rules, and tech/room boundaries across the last 45 days.',
+          'Checks 5 rules: Watchman device vs. PPPR bundle mismatch, 2+ Used ablation catheters in one case, 2+ Used ICE/Generator/LAAO anchors in one case, transseptal needle/sheath without ICE, and ablation catheter without mapping/return patches.',
         ],
       };
     }
     if (revenueSubTab === 'instant_add') {
       return {
         title: 'Stocked Instant-Add Exceptions — Guide & Data Logic',
-        subtitle: 'Flags stocked items added on the fly during cases instead of pulled from regular inventory.',
+        subtitle: 'Flags stocked items added on the fly during cases with transaction type, scan clock time, and scanning tech.',
         howToUse: [
-          'If an item is rep-supplied or consignment trunk stock, tap the "Trunk Stock" button on the row to tag it and suppress future false alerts.',
+          'Review who performed the Instant-Add and when, or tap "Trunk Stock" on rep/consignment items to suppress future false alerts.',
         ],
         howDerived: [
-          'Extracts Instant-Add transactions from QSight Transaction Detail for non-virtual items that are not yet tagged as Trunk Stock.',
+          'Extracts Add - Instant Add transactions from QSight Transaction Detail (preserving combined Date/Time and scanning User/Tech) for non-virtual items not tagged as Trunk Stock.',
         ],
       };
     }
@@ -370,7 +374,8 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
   onOpenProduct,
   onOpenAdmin,
 }) => {
-  const { supplies, locations, analyticsState, activeRole, updateSupply } = useInventory();
+  const { supplies, locations, analyticsState, substituteLinks, activeRole, updateSupply } =
+    useInventory();
   const initialNav = useMemo(() => loadPersistedNav(), []);
 
   const [activeTab, setActiveTab] = useState<AnalyticsTab>(initialNav.activeTab);
@@ -387,6 +392,11 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
   const [wasteFilter, setWasteFilter] = useState<WasteCardFilter>('all');
   const [selectedWasteEvent, setSelectedWasteEvent] = useState<EnrichedWasteEvent | null>(null);
   const [healthFilter, setHealthFilter] = useState<HealthCardFilter>('all');
+  const [rgCategoryFilter, setRgCategoryFilter] = useState<'all' | RgAuditCategory>('all');
+  const [rgInspectTarget, setRgInspectTarget] = useState<{
+    physicianName: string;
+    encounterId?: string;
+  } | null>(null);
 
   const [pullHorizonDays, setPullHorizonDays] = useState<30 | 60 | 90>(60);
   const [pulledLotIds, setPulledLotIds] = useState<Record<string, boolean>>({});
@@ -458,9 +468,19 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
         analyticsState,
         isStaffView ? 'all' : globalFilter,
         pullHorizonDays,
-        burnHorizon
+        burnHorizon,
+        substituteLinks
       ),
-    [supplies, locations, analyticsState, isStaffView, globalFilter, pullHorizonDays, burnHorizon]
+    [
+      supplies,
+      locations,
+      analyticsState,
+      isStaffView,
+      globalFilter,
+      pullHorizonDays,
+      burnHorizon,
+      substituteLinks,
+    ]
   );
 
   const hasAnyUploads =
@@ -472,6 +492,25 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
     if (wasteFilter === 'all') return report.wasteEvents;
     return report.wasteEvents.filter((ev) => ev.bucket === wasteFilter);
   }, [wasteFilter, report.wasteEvents]);
+
+  const rgCategoryCounts = useMemo(() => {
+    const counts: Record<RgAuditCategory, number> = {
+      pppr_mismatch: 0,
+      dual_ablation: 0,
+      dual_anchor: 0,
+      transseptal_no_ice: 0,
+      ablation_no_patches: 0,
+    };
+    for (const f of report.rgAuditFindings) {
+      counts[f.category] = (counts[f.category] || 0) + 1;
+    }
+    return counts;
+  }, [report.rgAuditFindings]);
+
+  const filteredRgFindings = useMemo(() => {
+    if (rgCategoryFilter === 'all') return report.rgAuditFindings;
+    return report.rgAuditFindings.filter((f) => f.category === rgCategoryFilter);
+  }, [rgCategoryFilter, report.rgAuditFindings]);
 
   const activeGuide = useMemo(
     () => getReportGuide(activeTab, huddleFilter, burnSubTab, revenueSubTab, healthSubTab),
@@ -605,10 +644,10 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
           icon: Receipt,
           badge:
             report.stockedInstantAdds.length +
-            report.rgBundleMismatches.length +
+            report.rgAuditFindings.length +
             report.ghostLots.length,
           badgeTone:
-            report.stockedInstantAdds.length + report.rgBundleMismatches.length > 0
+            report.stockedInstantAdds.length + report.rgAuditFindings.length > 0
               ? 'bg-amber-100 text-amber-800'
               : 'bg-emerald-100 text-emerald-700',
         },
@@ -874,7 +913,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
               <div className="text-2xl font-black text-red-700 mt-0.5">
                 {report.morningHuddleCritical.length}
               </div>
-              <div className="text-[11px] text-gray-500">Tight runway / low par</div>
+              <div className="text-[11px] text-gray-500">Low Days of Supply (DoS) / low par</div>
             </button>
 
             <button
@@ -1101,7 +1140,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
               <h2 className="text-sm font-bold text-gray-900 flex items-center gap-2">
                 <ShieldAlert className="w-4 h-4 text-red-600" />
                 <span>
-                  Huddle Critical Items — Tight Runway &amp; Low Par (
+                  Huddle Critical Items — Low Days of Supply (DoS) &amp; Low Par (
                   {report.morningHuddleCritical.length})
                 </span>
               </h2>
@@ -1127,8 +1166,8 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                             {item.supply.catalogNo}
                           </span>
                           {item.daysOfSupply !== undefined && (
-                            <span className="text-[10px] font-extrabold px-2 py-0.5 rounded-full bg-red-100 text-red-800">
-                              {item.daysOfSupply}d runway
+                            <span className="text-[10px] font-extrabold px-2 py-0.5 rounded-full bg-red-100 text-red-800 tabular-nums">
+                              {item.daysOfSupply}d DoS
                             </span>
                           )}
                           {item.linkedPhysicians.map((doc) => (
@@ -1687,7 +1726,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
               [
                 { id: 'waste', label: `Waste (${formatCurrency(report.wasteTotals.grandTotalCost)})` },
                 { id: 'cost_compare', label: 'Cost Compare' },
-                { id: 'rg', label: `RG Pre-Audit (${report.rgBundleMismatches.length})` },
+                { id: 'rg', label: `RG Pre-Audit (${report.rgAuditFindings.length})` },
                 { id: 'instant_add', label: `Instant-Adds (${report.stockedInstantAdds.length})` },
                 { id: 'ghost_lots', label: `Ghost Lots (${report.ghostLots.length})` },
                 { id: 'loaners', label: `Loaners (${report.unreturnedLoaners.length})` },
@@ -1849,77 +1888,193 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
           )}
 
           {revenueSubTab === 'rg' &&
-            (report.rgBundleMismatches.length === 0 ? (
+            (report.rgAuditFindings.length === 0 ? (
               <div className="p-4 rounded-2xl bg-emerald-50 border border-emerald-200 text-xs font-bold text-emerald-800 flex items-center gap-2">
-                <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+                <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
                 <span>
-                  RG Pre-Audit: All Watchman device scans match PPPR per-procedure bundle charges.
+                  RG Pre-Audit (Last 45 Days): All Clear across Watchman PPPR, Dual Ablation, Dual Anchors, Transseptal without ICE, and Ablation without Patches.
                 </span>
               </div>
             ) : (
-              <div className="bg-white rounded-2xl p-4 sm:p-5 border border-red-200 shadow-xs space-y-2.5">
-                <h2 className="text-sm font-bold text-gray-900 flex items-center gap-2">
-                  <Receipt className="w-4 h-4 text-red-600" />
-                  <span>
-                    Revenue Guardian Pre-Audit — Bundle Mismatches ({report.rgBundleMismatches.length})
+              <div className="bg-white rounded-2xl p-4 sm:p-5 border border-gray-200 shadow-xs space-y-3">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <h2 className="text-sm font-bold text-gray-900 flex items-center gap-2">
+                    <Receipt className="w-4 h-4 text-red-600" />
+                    <span className="tabular-nums">
+                      Revenue Guardian Pre-Audit ({report.rgAuditFindings.length})
+                    </span>
+                  </h2>
+                  <span className="text-[11px] font-semibold text-gray-500">
+                    Last 45 days · Newest first
                   </span>
-                </h2>
-                <div className="divide-y divide-gray-100 text-xs">
-                  {report.rgBundleMismatches.map((m, idx) => (
-                    <div
-                      key={idx}
-                      className="py-2.5 flex items-center justify-between gap-2 flex-wrap"
+                </div>
+
+                <div className="flex items-center gap-1.5 flex-wrap pb-1 border-b border-gray-100">
+                  {(
+                    [
+                      { id: 'all', label: 'All Findings', count: report.rgAuditFindings.length },
+                      { id: 'pppr_mismatch', label: 'Watchman PPPR', count: rgCategoryCounts.pppr_mismatch },
+                      { id: 'dual_ablation', label: 'Dual Ablation', count: rgCategoryCounts.dual_ablation },
+                      { id: 'dual_anchor', label: 'Dual Anchors', count: rgCategoryCounts.dual_anchor },
+                      { id: 'transseptal_no_ice', label: 'Missing ICE', count: rgCategoryCounts.transseptal_no_ice },
+                      { id: 'ablation_no_patches', label: 'Missing Patches', count: rgCategoryCounts.ablation_no_patches },
+                    ] as { id: 'all' | RgAuditCategory; label: string; count: number }[]
+                  ).map((cat) => (
+                    <button
+                      key={cat.id}
+                      type="button"
+                      onClick={() => setRgCategoryFilter(cat.id)}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition tabular-nums ${
+                        rgCategoryFilter === cat.id
+                          ? 'bg-slate-900 text-white'
+                          : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                      }`}
                     >
-                      <div>
-                        <span className="font-bold text-gray-900">{m.leadPhysician}</span>
-                        <span className="text-gray-400 mx-1.5">•</span>
-                        <span className="font-mono text-gray-600">{m.date}</span>
-                        <p className="text-red-700 font-semibold mt-0.5">{m.note}</p>
-                      </div>
-                      <span className="px-2.5 py-1 rounded-full bg-red-50 text-red-700 font-bold text-[11px]">
-                        Device: {m.deviceCount} | PPPR: {m.bundleCount}
-                      </span>
-                    </div>
+                      {cat.label} ({cat.count})
+                    </button>
                   ))}
                 </div>
+
+                {filteredRgFindings.length === 0 ? (
+                  <p className="text-xs text-gray-500 py-3">
+                    No findings in this rule category over the last 45 days.
+                  </p>
+                ) : (
+                  <div className="divide-y divide-gray-100 text-xs max-h-[420px] overflow-y-auto">
+                    {filteredRgFindings.map((f) => {
+                      const timeWindow = f.startTime
+                        ? f.endTime && f.endTime !== f.startTime
+                          ? `${formatClockTime(f.startTime)}–${formatClockTime(f.endTime)}`
+                          : formatClockTime(f.startTime)
+                        : null;
+                      return (
+                        <div
+                          key={f.id}
+                          className="py-3 flex items-start justify-between gap-3 flex-wrap"
+                        >
+                          <div className="min-w-0 flex-1 space-y-1">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span
+                                className={`text-[10px] font-extrabold uppercase tracking-wider ${
+                                  f.severity === 'high' ? 'text-red-700' : 'text-amber-700'
+                                }`}
+                              >
+                                {f.severity === 'high' ? 'High Priority' : 'Review'}
+                              </span>
+                              <span className="text-gray-300">·</span>
+                              <span className="font-bold text-gray-900">{f.leadPhysician}</span>
+                              <span className="text-gray-300">·</span>
+                              <span className="font-mono text-gray-600 tabular-nums">
+                                {f.date}
+                                {timeWindow ? ` · ${timeWindow}` : ''}
+                              </span>
+                              <span className="text-gray-300">·</span>
+                              <span className="font-semibold text-slate-700">{f.badgeText}</span>
+                            </div>
+                            <p className="font-semibold text-gray-900">{f.title}</p>
+                            <p className="text-[11px] text-gray-600 leading-relaxed">{f.detail}</p>
+                            {f.involvedCatalogs.length > 0 && (
+                              <div className="flex items-center gap-1.5 flex-wrap pt-0.5 text-[11px] font-mono text-[#0078D4]">
+                                {f.involvedCatalogs.slice(0, 6).map((cat) => (
+                                  <button
+                                    key={cat}
+                                    type="button"
+                                    onClick={() => onOpenProduct(cat)}
+                                    className="hover:underline font-bold"
+                                  >
+                                    {cat}
+                                  </button>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setRgInspectTarget({
+                                physicianName: f.leadPhysician,
+                                encounterId: f.encounterId,
+                              })
+                            }
+                            className="shrink-0 px-3 py-1.5 rounded-lg bg-slate-50 hover:bg-blue-50 text-[#0078D4] border border-gray-200 hover:border-blue-200 text-[11px] font-bold flex items-center gap-1 transition"
+                          >
+                            <span>Inspect Encounter</span>
+                            <ArrowRight className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
             ))}
 
           {revenueSubTab === 'instant_add' &&
             (report.stockedInstantAdds.length === 0 ? (
               <div className="p-4 rounded-2xl bg-emerald-50 border border-emerald-200 text-xs font-bold text-emerald-800 flex items-center gap-2">
-                <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+                <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
                 <span>
                   Stocked Instant-Adds: All Clear (tagged trunk/rep stock automatically filtered out).
                 </span>
               </div>
             ) : (
-              <div className="bg-white rounded-2xl p-4 sm:p-5 border border-amber-200 shadow-xs space-y-2.5">
-                <h2 className="text-sm font-bold text-gray-900 flex items-center gap-2">
-                  <AlertTriangle className="w-4 h-4 text-amber-600" />
-                  <span>
-                    Stocked-Item Instant-Add Exceptions ({report.stockedInstantAdds.length})
+              <div className="bg-white rounded-2xl p-4 sm:p-5 border border-gray-200 shadow-xs space-y-2.5">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <h2 className="text-sm font-bold text-gray-900 flex items-center gap-2">
+                    <AlertTriangle className="w-4 h-4 text-amber-600" />
+                    <span className="tabular-nums">
+                      Stocked-Item Instant-Add Exceptions ({report.stockedInstantAdds.length})
+                    </span>
+                  </h2>
+                  <span className="text-[11px] font-semibold text-gray-500">
+                    Newest first · Tap item for details
                   </span>
-                </h2>
-                <div className="divide-y divide-gray-100 max-h-72 overflow-y-auto">
-                  {report.stockedInstantAdds.slice(0, 25).map((ev, idx) => (
+                </div>
+                <div className="divide-y divide-gray-100 max-h-96 overflow-y-auto">
+                  {report.stockedInstantAdds.slice(0, 50).map((ev, idx) => (
                     <div
-                      key={`${ev.catalogNo}-${ev.date}-${idx}`}
+                      key={`${ev.catalogNo}-${ev.date}-${ev.time || idx}-${idx}`}
                       onClick={() => onOpenProduct(ev.catalogNo)}
-                      className="py-2.5 text-left text-xs flex items-center justify-between gap-2 hover:bg-amber-50/40 cursor-pointer"
+                      className="py-2.5 text-left text-xs flex items-center justify-between gap-3 hover:bg-amber-50/40 cursor-pointer"
                     >
-                      <div className="min-w-0">
-                        <span className="font-mono font-bold text-[#0078D4] mr-2">
-                          {ev.catalogNo}
-                        </span>
-                        <span className="font-semibold text-gray-900">{ev.description}</span>
-                        <div className="text-[11px] text-gray-500">
-                          {ev.date} • Par: {ev.parLevel}
-                          {ev.lotNo ? ` • Lot: ${ev.lotNo}` : ''}
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="font-mono font-bold text-[#0078D4]">
+                            {ev.catalogNo}
+                          </span>
+                          <span className="font-semibold text-gray-900">{ev.description}</span>
+                        </div>
+                        <div className="text-[11px] text-gray-500 mt-0.5 flex items-center gap-1.5 flex-wrap tabular-nums">
+                          <span className="font-mono font-semibold text-gray-700">
+                            {ev.date}
+                            {ev.time ? ` · ${formatClockTime(ev.time)}` : ''}
+                          </span>
+                          <span className="text-gray-300">·</span>
+                          <span className="font-semibold text-amber-800">
+                            {ev.txType || 'Add - Instant Add'}
+                          </span>
+                          {ev.techName && (
+                            <>
+                              <span className="text-gray-300">·</span>
+                              <span className="text-gray-700 font-medium">
+                                Tech: {ev.techName}
+                              </span>
+                            </>
+                          )}
+                          <span className="text-gray-300">·</span>
+                          <span>Par: {ev.parLevel}</span>
+                          {ev.lotNo && (
+                            <>
+                              <span className="text-gray-300">·</span>
+                              <span className="font-mono">Lot: {ev.lotNo}</span>
+                            </>
+                          )}
                         </div>
                       </div>
                       <div className="flex items-center gap-2 shrink-0">
-                        <span className="font-extrabold text-amber-800">+{ev.qty}</span>
+                        <span className="font-mono font-extrabold text-amber-800 tabular-nums">
+                          +{ev.qty}
+                        </span>
                         {canManage && (
                           <button
                             type="button"
@@ -2343,6 +2498,18 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
             </div>
           </div>
         </div>
+      )}
+      {!isStaffView && rgInspectTarget && (
+        <PhysicianTransactionsModal
+          physicianName={rgInspectTarget.physicianName}
+          initialEncounterId={rgInspectTarget.encounterId}
+          isOpen={Boolean(rgInspectTarget)}
+          onClose={() => setRgInspectTarget(null)}
+          onOpenProduct={(cat) => {
+            setRgInspectTarget(null);
+            onOpenProduct(cat);
+          }}
+        />
       )}
     </div>
   );

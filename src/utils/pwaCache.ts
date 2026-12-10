@@ -58,11 +58,39 @@ function stripCacheBustParam(): void {
   }
 }
 
+type PreReloadHook = () => Promise<void> | void;
+
+const preReloadHooks = new Set<PreReloadHook>();
+
+/**
+ * Registers an async flush callback to run before an automatic PWA update reload
+ * or manual cache reset so pending Firestore edits are never aborted mid-flight.
+ */
+export function registerPreReloadFlushHook(hook: PreReloadHook): () => void {
+  preReloadHooks.add(hook);
+  return () => {
+    preReloadHooks.delete(hook);
+  };
+}
+
+async function runPreReloadHooks(timeoutMs = 3500): Promise<void> {
+  if (preReloadHooks.size === 0 || typeof window === 'undefined') return;
+  try {
+    await Promise.race([
+      Promise.allSettled(Array.from(preReloadHooks).map((fn) => Promise.resolve(fn()))),
+      new Promise<void>((resolve) => window.setTimeout(resolve, timeoutMs)),
+    ]);
+  } catch {
+    // Never block reload indefinitely
+  }
+}
+
 /**
  * Clears all service workers and Cache Storage entries, then forces a fresh reload.
  * Intended for the manual Admin "Reset App Cache & Reload" button.
  */
 export async function resetAppCacheAndReload(): Promise<CacheClearResult> {
+  await runPreReloadHooks(3500);
   const result = await clearBrowserAppCaches();
 
   if (typeof window !== 'undefined') {
@@ -89,7 +117,8 @@ export async function resetAppCacheAndReload(): Promise<CacheClearResult> {
  * - In development: automatically unregisters any stale service worker and clears
  *   Workbox caches, triggering at most one guarded reload if a stale SW was present.
  * - In production: registers the auto-updating Workbox service worker, checks for
- *   updates on tab focus/interval, and reloads cleanly once a new worker takes control.
+ *   updates on tab focus/interval, and flushes pending cloud writes before reloading
+ *   once a new worker takes control.
  */
 export function initPwaCacheLifecycle(): void {
   if (typeof window === 'undefined') return;
@@ -124,14 +153,16 @@ export function initPwaCacheLifecycle(): void {
     return;
   }
 
-  // Production auto-update registration with clean controllerchange reload
+  // Production auto-update registration with flush-before-reload protection
   let reloading = false;
   if ('serviceWorker' in navigator) {
     const hadExistingController = Boolean(navigator.serviceWorker.controller);
     navigator.serviceWorker.addEventListener('controllerchange', () => {
       if (!hadExistingController || reloading) return;
       reloading = true;
-      window.location.reload();
+      void runPreReloadHooks(3500).finally(() => {
+        window.location.reload();
+      });
     });
   }
 

@@ -8,10 +8,14 @@ import { gzipString, gunzipToString } from './compression';
  */
 export interface ArchivedTxRow {
   d: string; // ISO date (YYYY-MM-DD)
+  tm?: string; // Time of day (HH:MM or HH:MM:SS)
   c: string; // Catalog No. (uppercase)
+  ds?: string; // Description
   q: number; // Quantity (Ea)
   t: string; // Transaction Type
   p?: string; // Lead Physician
+  u?: string; // Scanning Tech / User
+  r?: string; // Room / Location
   l?: string; // Lot No
   f: string; // Fingerprint hash for deduplication
 }

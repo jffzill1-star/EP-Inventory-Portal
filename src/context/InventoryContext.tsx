@@ -2,6 +2,20 @@ import React, { createContext, useContext, useState, useEffect, useMemo, useRef 
 import { doc, onSnapshot, setDoc, getDoc, updateDoc } from 'firebase/firestore';
 import { db, isFirebaseConfigured } from '../lib/firebase';
 import { useAuth } from './AuthContext';
+import { registerPreReloadFlushHook } from '../utils/pwaCache';
+import { formatDynamicAddress } from '../utils/locationFormatter';
+import {
+  readUnsyncedOutbox,
+  recordOutboxLocation,
+  recordOutboxAsset,
+  clearOutboxLocations,
+  clearOutboxAssets,
+  readStoredLocalRecovery,
+  writeStoredLocalRecovery,
+  mergeOutboxIntoRemote,
+  extractPreSyncLocalDiffs,
+  buildLocationAuditCsv,
+} from '../utils/localOutbox';
 import {
   Supply,
   Asset,
@@ -11,6 +25,9 @@ import {
   AuditLogEntry,
   AuditLogMeta,
   AuditItemDiff,
+  LocationAuditAction,
+  LocationAuditEvent,
+  LocalStorageRecoveryPayload,
   CriticalityTier,
   LifecycleStatus,
   SubstituteLink,
@@ -61,6 +78,8 @@ import { sanitizeFloorMapLayout } from '../utils/floorMapBlueprint';
 export type HierarchyCategory = 'areas' | 'sections' | 'storageTypes';
 
 export type FloorMapDoorKind = 'single' | 'double' | 'sliding' | 'opening';
+export type FloorMapDoorHingeSide = 'left' | 'right';
+export type FloorMapDoorSwingDirection = 'out' | 'in';
 export type FloorMapFixtureKind = 'cart' | 'rack' | 'aisle' | 'cabinet';
 export type FloorMapRotationDeg = 0 | 90 | 180 | 270;
 
@@ -92,6 +111,8 @@ export interface FloorMapDoor {
   width: number;
   rotation: FloorMapRotationDeg;
   routable: boolean;
+  hingeSide?: FloorMapDoorHingeSide;
+  swingDirection?: FloorMapDoorSwingDirection;
   zoneA?: string;
   zoneB?: string;
   label?: string;
@@ -147,6 +168,37 @@ const EMPTY_ANALYTICS_STATE: AnalyticsState = {
 
 const DEFAULT_POSITION_PREFIXES = ['P', 'H', 'Slot', 'Hook'];
 
+export interface CloudWriteError {
+  code: string;
+  message: string;
+  timestamp: string;
+}
+
+type MasterSliceKey =
+  | 'supplies'
+  | 'locations'
+  | 'assets'
+  | 'areas'
+  | 'sections'
+  | 'storageTypes'
+  | 'floorMapLayout'
+  | 'flaggedItems'
+  | 'auditLogs'
+  | 'substituteLinks';
+
+const ALL_MASTER_SLICE_KEYS: MasterSliceKey[] = [
+  'supplies',
+  'locations',
+  'assets',
+  'areas',
+  'sections',
+  'storageTypes',
+  'floorMapLayout',
+  'flaggedItems',
+  'auditLogs',
+  'substituteLinks',
+];
+
 interface InventoryContextType {
   supplies: Supply[];
   locations: SupplyLocation[];
@@ -165,6 +217,17 @@ interface InventoryContextType {
   analyticsState: AnalyticsState;
   isSyncing: boolean;
   cloudConnected: boolean;
+  cloudWriteError: CloudWriteError | null;
+  hasPendingCloudWrite: boolean;
+  retryCloudSync: () => Promise<boolean>;
+  dismissCloudWriteError: () => void;
+  locationAuditEvents: LocationAuditEvent[];
+  localRecoveryItems: LocalStorageRecoveryPayload | null;
+  syncLocalRecoveryToCloud: () => { locationsRestored: number; assetsRestored: number };
+  dismissLocalRecovery: () => void;
+  reactivateLocation: (id: string) => void;
+  restoreAllMappedArchivedSupplies: () => number;
+  exportLocationAuditCSV: () => void;
   quickAdjustQuantity: (catalogNo: string, delta: number) => void;
   updateSupply: (catalogNo: string, updates: Partial<Supply>) => void;
   setSupplyArchived: (
@@ -310,8 +373,68 @@ interface AnalyticsVersionsMap {
   usagePacing?: string;
 }
 
-const MASTER_WRITE_DEBOUNCE_MS = 1200;
+const MASTER_WRITE_DEBOUNCE_MS = 600;
 const ANALYTICS_WRITE_DEBOUNCE_MS = 450;
+const LOCATION_AUDIT_STORAGE_KEY = 'ep_portal_location_audit_v1';
+const MAX_LOCATION_AUDIT_EVENTS = 1000;
+
+function buildActiveMappedCatalogSet(locs: SupplyLocation[]): Set<string> {
+  const set = new Set<string>();
+  for (const loc of locs) {
+    if (!loc.active || !loc.catalogNo) continue;
+    const catLower = loc.catalogNo.trim().toLowerCase();
+    if (catLower) set.add(catLower);
+    const baseLower = normalizeCatalogBase(loc.catalogNo).toLowerCase();
+    if (baseLower) set.add(baseLower);
+  }
+  return set;
+}
+
+function mergeLocationAuditLists(
+  a: LocationAuditEvent[],
+  b: LocationAuditEvent[]
+): LocationAuditEvent[] {
+  const byId = new Map<string, LocationAuditEvent>();
+  for (const item of [...a, ...b]) {
+    if (item && item.id) {
+      byId.set(item.id, item);
+    }
+  }
+  return Array.from(byId.values())
+    .sort((x, y) => (y.timestamp || '').localeCompare(x.timestamp || ''))
+    .slice(0, MAX_LOCATION_AUDIT_EVENTS);
+}
+
+function formatCloudWriteError(err: unknown): CloudWriteError {
+  const code = String((err as { code?: unknown })?.code || 'unknown');
+  const rawMessage = String((err as { message?: unknown })?.message || '');
+  const lowerMsg = rawMessage.toLowerCase();
+
+  let message = 'Unable to save changes to the cloud database. Tap Retry Save to try again.';
+  if (code === 'permission-denied') {
+    message =
+      'Cloud save was blocked by Firestore permissions. Your changes are only stored on this device until permissions are updated.';
+  } else if (
+    code === 'invalid-argument' ||
+    lowerMsg.includes('maximum allowed size') ||
+    lowerMsg.includes('exceeds') ||
+    lowerMsg.includes('too large')
+  ) {
+    message =
+      'Cloud save failed because the portal master document exceeded Firestore’s 1 MB document limit.';
+  } else if (code === 'unavailable' || code === 'deadline-exceeded') {
+    message =
+      'Could not reach the cloud database. Check your network connection and tap Retry Save.';
+  } else if (rawMessage) {
+    message = `Cloud save failed (${code}): ${rawMessage}`;
+  }
+
+  return {
+    code,
+    message,
+    timestamp: new Date().toISOString(),
+  };
+}
 
 const INITIAL_SUB_ZONES = [
   ...DEFAULT_SECTIONS,
@@ -485,13 +608,86 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   const [isSyncing, setIsSyncing] = useState(false);
   const [cloudConnected, setCloudConnected] = useState(false);
+  const [cloudWriteError, setCloudWriteError] = useState<CloudWriteError | null>(null);
+  const [hasPendingCloudWrite, setHasPendingCloudWrite] = useState(false);
+  const [locationAuditEvents, setLocationAuditEvents] = useState<LocationAuditEvent[]>(() => {
+    try {
+      const saved = localStorage.getItem(LOCATION_AUDIT_STORAGE_KEY);
+      return saved ? (JSON.parse(saved) as LocationAuditEvent[]) : [];
+    } catch {
+      return [];
+    }
+  });
+  const [localRecoveryItems, setLocalRecoveryItems] = useState<LocalStorageRecoveryPayload | null>(
+    () => readStoredLocalRecovery()
+  );
+
+  // Capture pre-sync localStorage snapshot ONCE synchronously on mount BEFORE onSnapshot can overwrite localStorage
+  const preSyncLocalSnapshotRef = useRef<{
+    locations: SupplyLocation[];
+    assets: Asset[];
+  }>({
+    locations: (() => {
+      try {
+        const raw = localStorage.getItem(STORAGE_KEYS.LOCATIONS);
+        return raw ? (JSON.parse(raw) as SupplyLocation[]) : [];
+      } catch {
+        return [];
+      }
+    })(),
+    assets: (() => {
+      try {
+        const raw = localStorage.getItem(STORAGE_KEYS.ASSETS);
+        return raw ? (JSON.parse(raw) as Asset[]) : [];
+      } catch {
+        return [];
+      }
+    })(),
+  });
+  const firstRemoteSyncHandledRef = useRef(false);
+  const locationAuditHydratedRef = useRef(false);
+  const locationAuditDirtyRef = useRef(false);
+  const latestLocationAuditRef = useRef<LocationAuditEvent[]>(locationAuditEvents);
+  latestLocationAuditRef.current = locationAuditEvents;
 
   const initialHydrationDoneRef = useRef(false);
-  const skipNextCloudWriteRef = useRef(false);
+  const masterDocExistsRef = useRef(false);
   const analyticsHydratedRef = useRef(false);
   const seededMasterRef = useRef(false);
   const legacyAnalyticsCheckedRef = useRef(false);
   const txFingerprintsLoadedRef = useRef(false);
+  const dirtyMasterSlicesRef = useRef<Set<MasterSliceKey>>(new Set());
+  const inFlightMasterSlicesRef = useRef<Set<MasterSliceKey>>(new Set());
+  const lastRemoteSlicesRef = useRef<Partial<Record<MasterSliceKey, unknown>>>({});
+  const prevMasterSlicesRef = useRef<Record<MasterSliceKey, unknown>>({
+    supplies,
+    locations,
+    assets,
+    areas,
+    sections,
+    storageTypes,
+    floorMapLayout,
+    flaggedItems,
+    auditLogs,
+    substituteLinks,
+  });
+  const latestMasterSlicesRef = useRef<Record<MasterSliceKey, unknown>>(
+    prevMasterSlicesRef.current
+  );
+  latestMasterSlicesRef.current = {
+    supplies,
+    locations,
+    assets,
+    areas,
+    sections,
+    storageTypes,
+    floorMapLayout,
+    flaggedItems,
+    auditLogs,
+    substituteLinks,
+  };
+  const authRoleRef = useRef<UserRole>(authRole);
+  authRoleRef.current = authRole;
   const dirtyAnalyticsSlicesRef = useRef<Set<AnalyticsSliceKey>>(new Set());
   const localAnalyticsVersionsRef = useRef<AnalyticsVersionsMap>((() => {
     try {
@@ -505,8 +701,8 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const analyticsVersionsStateRef = useRef<AnalyticsVersionsMap>({
     ...localAnalyticsVersionsRef.current,
   });
-  const pendingMasterPayloadRef = useRef<Record<string, unknown> | null>(null);
   const masterWriteTimerRef = useRef<number | null>(null);
+  const flushPendingMasterWriteRef = useRef<() => Promise<boolean>>(async () => true);
   const clientInstanceIdRef = useRef(
     `client-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`
   );
@@ -650,36 +846,64 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           unsubscribeMaster = onSnapshot(
             masterDocRef,
             (docSnap) => {
-              setCloudConnected(true);
-              initialHydrationDoneRef.current = true;
-              analyticsHydratedRef.current = true;
-              setIsSyncing(false);
-
               if (!docSnap.exists()) {
-                if (!seededMasterRef.current && !isCancelled) {
+                // Never seed or unlock cloud writes from an unconfirmed local cache miss
+                if (docSnap.metadata.fromCache) {
+                  return;
+                }
+                setCloudConnected(true);
+                masterDocExistsRef.current = false;
+                initialHydrationDoneRef.current = true;
+                analyticsHydratedRef.current = true;
+                setIsSyncing(false);
+
+                if (
+                  !seededMasterRef.current &&
+                  !isCancelled &&
+                  authRoleRef.current === 'Administrator'
+                ) {
                   seededMasterRef.current = true;
+                  const snapshot = latestMasterSlicesRef.current;
                   void setDoc(
                     masterDocRef,
                     stripUndefined({
-                      supplies,
-                      locations,
-                      assets,
-                      areas,
-                      sections,
-                      storageTypes,
-                      floorMapLayout: sanitizeFloorMapLayout(floorMapLayout),
-                      flaggedItems,
-                      auditLogs,
-                      substituteLinks,
+                      supplies: snapshot.supplies,
+                      locations: snapshot.locations,
+                      assets: snapshot.assets,
+                      areas: snapshot.areas,
+                      sections: snapshot.sections,
+                      storageTypes: snapshot.storageTypes,
+                      floorMapLayout: sanitizeFloorMapLayout(
+                        snapshot.floorMapLayout as FloorMapLayoutConfig
+                      ),
+                      flaggedItems: snapshot.flaggedItems,
+                      auditLogs: snapshot.auditLogs,
+                      substituteLinks: snapshot.substituteLinks,
                       analyticsVersions: analyticsVersionsStateRef.current,
                       updatedAt: new Date().toISOString(),
                       updatedByClient: clientInstanceIdRef.current,
+                    }),
+                    { merge: true }
+                  )
+                    .then(() => {
+                      masterDocExistsRef.current = true;
                     })
-                  ).catch((err) => {
-                    console.warn('Failed to seed initial master doc:', err);
-                  });
+                    .catch((err) => {
+                      seededMasterRef.current = false;
+                      console.warn('Failed to seed initial master doc:', err);
+                      setCloudWriteError(formatCloudWriteError(err));
+                    });
                 }
                 return;
+              }
+
+              setCloudConnected(true);
+              masterDocExistsRef.current = true;
+              initialHydrationDoneRef.current = true;
+              analyticsHydratedRef.current = true;
+              setIsSyncing(false);
+              if (dirtyMasterSlicesRef.current.size === 0) {
+                setCloudWriteError(null);
               }
 
               const data = docSnap.data();
@@ -729,54 +953,173 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
                 return;
               }
 
-              const hasUpdates =
-                Array.isArray(data.supplies) ||
-                Array.isArray(data.locations) ||
-                Array.isArray(data.assets) ||
-                Array.isArray(data.areas) ||
-                Array.isArray(data.sections) ||
-                Array.isArray(data.storageTypes) ||
-                Boolean(data.floorMapLayout && typeof data.floorMapLayout === 'object') ||
-                Array.isArray(data.flaggedItems) ||
-                Array.isArray(data.substituteLinks) ||
-                (Array.isArray(data.auditLogs) && data.auditLogs.length > 0);
+              const canApplyRemote = (slice: MasterSliceKey) =>
+                !dirtyMasterSlicesRef.current.has(slice) &&
+                !inFlightMasterSlicesRef.current.has(slice);
 
-              if (!hasUpdates) return;
+              const isManagerUser =
+                authRoleRef.current === 'Administrator' ||
+                authRoleRef.current === 'Inventory Coordinator';
 
-              skipNextCloudWriteRef.current = true;
-              if (Array.isArray(data.supplies)) setSupplies(deduplicateSupplies(data.supplies));
-              if (Array.isArray(data.locations)) setLocations(data.locations);
-              if (Array.isArray(data.assets)) setAssets(data.assets);
-              if (Array.isArray(data.areas) && data.areas.length > 0) setAreas(data.areas);
-              if (Array.isArray(data.sections) && data.sections.length > 0) {
+              let incomingLocations: SupplyLocation[] | null = Array.isArray(data.locations)
+                ? (data.locations as SupplyLocation[])
+                : null;
+              let incomingAssets: Asset[] | null = Array.isArray(data.assets)
+                ? (data.assets as Asset[])
+                : null;
+
+              // On first confirmed cloud hydration for Admins/Coordinators, protect & extract unsynced local creations
+              if (!firstRemoteSyncHandledRef.current && (incomingLocations || incomingAssets)) {
+                firstRemoteSyncHandledRef.current = true;
+
+                if (isManagerUser) {
+                  const remoteLocs = incomingLocations || [];
+                  const remoteAssts = incomingAssets || [];
+                  const outbox = readUnsyncedOutbox();
+                  const hasOutboxEntries =
+                    Object.keys(outbox.locations).length > 0 ||
+                    Object.keys(outbox.assets).length > 0;
+
+                  let mergedLocs = remoteLocs;
+                  let mergedAssts = remoteAssts;
+
+                  if (hasOutboxEntries) {
+                    const merged = mergeOutboxIntoRemote(remoteLocs, remoteAssts, outbox);
+                    mergedLocs = merged.nextLocations;
+                    mergedAssts = merged.nextAssets;
+
+                    if (merged.recoveredLocations.length > 0) {
+                      incomingLocations = mergedLocs;
+                      dirtyMasterSlicesRef.current.add('locations');
+                    }
+                    if (merged.recoveredAssets.length > 0) {
+                      incomingAssets = sortAssetListAlpha(mergedAssts, 'asc');
+                      dirtyMasterSlicesRef.current.add('assets');
+                    }
+                    if (
+                      merged.recoveredLocations.length > 0 ||
+                      merged.recoveredAssets.length > 0
+                    ) {
+                      setHasPendingCloudWrite(true);
+                      const recoveryEvent: LocationAuditEvent = {
+                        id: `laud-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                        timestamp: new Date().toISOString(),
+                        action: 'local_recovery_synced',
+                        actionLabel: 'Publication Local Outbox Merged',
+                        actor: user?.displayName || user?.email || authRoleRef.current,
+                        userRole: authRoleRef.current,
+                        details: `Auto-merged ${merged.recoveredLocations.length} location(s) and ${merged.recoveredAssets.length} storage unit(s) from device outbox after reload/publication.`,
+                      };
+                      locationAuditDirtyRef.current = true;
+                      setLocationAuditEvents((prev) =>
+                        mergeLocationAuditLists([recoveryEvent], prev)
+                      );
+                    }
+                  }
+
+                  // Also inspect pre-update localStorage snapshot for any pre-outbox Admin/Coordinator edits
+                  const preDiffs = extractPreSyncLocalDiffs(
+                    preSyncLocalSnapshotRef.current.locations,
+                    preSyncLocalSnapshotRef.current.assets,
+                    mergedLocs,
+                    mergedAssts
+                  );
+                  if (preDiffs) {
+                    writeStoredLocalRecovery(preDiffs);
+                    setLocalRecoveryItems(preDiffs);
+                  }
+                }
+              }
+
+              if (Array.isArray(data.supplies) && canApplyRemote('supplies')) {
+                const nextSupplies = deduplicateSupplies(data.supplies);
+                lastRemoteSlicesRef.current.supplies = nextSupplies;
+                setSupplies(nextSupplies);
+              }
+              if (incomingLocations) {
+                if (dirtyMasterSlicesRef.current.has('locations') && firstRemoteSyncHandledRef.current && isManagerUser && incomingLocations !== data.locations) {
+                  // Outbox merge produced a new locations array that needs flushing to cloud
+                  setLocations(incomingLocations);
+                } else if (canApplyRemote('locations')) {
+                  lastRemoteSlicesRef.current.locations = incomingLocations;
+                  setLocations(incomingLocations);
+                }
+              }
+              if (incomingAssets) {
+                if (dirtyMasterSlicesRef.current.has('assets') && firstRemoteSyncHandledRef.current && isManagerUser && incomingAssets !== data.assets) {
+                  // Outbox merge produced a new assets array that needs flushing to cloud
+                  setAssets(incomingAssets);
+                } else if (canApplyRemote('assets')) {
+                  lastRemoteSlicesRef.current.assets = incomingAssets;
+                  setAssets(incomingAssets);
+                }
+              }
+              if (Array.isArray(data.areas) && data.areas.length > 0 && canApplyRemote('areas')) {
+                lastRemoteSlicesRef.current.areas = data.areas;
+                setAreas(data.areas);
+              }
+              if (
+                Array.isArray(data.sections) &&
+                data.sections.length > 0 &&
+                canApplyRemote('sections')
+              ) {
+                lastRemoteSlicesRef.current.sections = data.sections;
                 setSections(data.sections);
               }
-              if (Array.isArray(data.storageTypes) && data.storageTypes.length > 0) {
+              if (
+                Array.isArray(data.storageTypes) &&
+                data.storageTypes.length > 0 &&
+                canApplyRemote('storageTypes')
+              ) {
+                lastRemoteSlicesRef.current.storageTypes = data.storageTypes;
                 setStorageTypes(data.storageTypes);
               }
-              if (data.floorMapLayout && typeof data.floorMapLayout === 'object') {
-                setFloorMapLayout(sanitizeFloorMapLayout(data.floorMapLayout as FloorMapLayoutConfig));
+              if (
+                data.floorMapLayout &&
+                typeof data.floorMapLayout === 'object' &&
+                canApplyRemote('floorMapLayout')
+              ) {
+                const nextFloorMap = sanitizeFloorMapLayout(
+                  data.floorMapLayout as FloorMapLayoutConfig
+                );
+                lastRemoteSlicesRef.current.floorMapLayout = nextFloorMap;
+                setFloorMapLayout(nextFloorMap);
               }
-              if (Array.isArray(data.flaggedItems)) setFlaggedItems(data.flaggedItems);
-              if (Array.isArray(data.substituteLinks)) setSubstituteLinks(data.substituteLinks);
-              if (Array.isArray(data.auditLogs) && data.auditLogs.length > 0) {
+              if (Array.isArray(data.flaggedItems) && canApplyRemote('flaggedItems')) {
+                lastRemoteSlicesRef.current.flaggedItems = data.flaggedItems;
+                setFlaggedItems(data.flaggedItems);
+              }
+              if (Array.isArray(data.substituteLinks) && canApplyRemote('substituteLinks')) {
+                lastRemoteSlicesRef.current.substituteLinks = data.substituteLinks;
+                setSubstituteLinks(data.substituteLinks);
+              }
+              if (
+                Array.isArray(data.auditLogs) &&
+                data.auditLogs.length > 0 &&
+                canApplyRemote('auditLogs')
+              ) {
+                lastRemoteSlicesRef.current.auditLogs = data.auditLogs;
                 setAuditLogs(data.auditLogs);
               }
             },
             (err) => {
               console.warn('Firestore snapshot listener error:', err);
               setCloudConnected(false);
-              initialHydrationDoneRef.current = true;
-              analyticsHydratedRef.current = true;
               setIsSyncing(false);
+              // Keep initialHydrationDoneRef false on snapshot error so stale localStorage can never overwrite Firestore
+              setCloudWriteError({
+                code: String((err as { code?: unknown })?.code || 'snapshot-error'),
+                message:
+                  'Could not sync with the cloud database. Cloud saving is paused to protect live inventory until connection recovers.',
+                timestamp: new Date().toISOString(),
+              });
             }
           );
         } catch (err) {
           console.warn('Firestore initialization error:', err);
           setCloudConnected(false);
-          initialHydrationDoneRef.current = true;
-          analyticsHydratedRef.current = true;
           setIsSyncing(false);
+          setCloudWriteError(formatCloudWriteError(err));
         }
         return;
       }
@@ -786,27 +1129,47 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         if (res.ok) {
           const data = await res.json();
           if (data?.initialized && data?.state && !isCancelled) {
-            skipNextCloudWriteRef.current = true;
-            setSupplies(deduplicateSupplies(data.state.supplies || []));
-            setLocations(data.state.locations || []);
-            setAssets(data.state.assets || sortAssetListAlpha(INITIAL_ASSETS, 'asc'));
+            const nextSupplies = deduplicateSupplies(data.state.supplies || []);
+            lastRemoteSlicesRef.current.supplies = nextSupplies;
+            setSupplies(nextSupplies);
+
+            const nextLocations = data.state.locations || [];
+            lastRemoteSlicesRef.current.locations = nextLocations;
+            setLocations(nextLocations);
+
+            const nextAssets = data.state.assets || sortAssetListAlpha(INITIAL_ASSETS, 'asc');
+            lastRemoteSlicesRef.current.assets = nextAssets;
+            setAssets(nextAssets);
+
             if (Array.isArray(data.state.areas) && data.state.areas.length > 0) {
+              lastRemoteSlicesRef.current.areas = data.state.areas;
               setAreas(data.state.areas);
             }
             if (Array.isArray(data.state.sections) && data.state.sections.length > 0) {
+              lastRemoteSlicesRef.current.sections = data.state.sections;
               setSections(data.state.sections);
             }
             if (Array.isArray(data.state.storageTypes) && data.state.storageTypes.length > 0) {
+              lastRemoteSlicesRef.current.storageTypes = data.state.storageTypes;
               setStorageTypes(data.state.storageTypes);
             }
             if (data.state.floorMapLayout && typeof data.state.floorMapLayout === 'object') {
-              setFloorMapLayout(data.state.floorMapLayout as FloorMapLayoutConfig);
+              const nextFloorMap = sanitizeFloorMapLayout(
+                data.state.floorMapLayout as FloorMapLayoutConfig
+              );
+              lastRemoteSlicesRef.current.floorMapLayout = nextFloorMap;
+              setFloorMapLayout(nextFloorMap);
             }
-            setFlaggedItems(data.state.flaggedItems || []);
+            const nextFlags = data.state.flaggedItems || [];
+            lastRemoteSlicesRef.current.flaggedItems = nextFlags;
+            setFlaggedItems(nextFlags);
+
             if (Array.isArray(data.state.substituteLinks)) {
+              lastRemoteSlicesRef.current.substituteLinks = data.state.substituteLinks;
               setSubstituteLinks(data.state.substituteLinks);
             }
             if (Array.isArray(data.state.auditLogs) && data.state.auditLogs.length > 0) {
+              lastRemoteSlicesRef.current.auditLogs = data.state.auditLogs;
               setAuditLogs(data.state.auditLogs);
             }
           }
@@ -829,29 +1192,122 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     };
   }, []);
 
-  const flushPendingMasterWrite = async () => {
+  const flushPendingMasterWrite = async (): Promise<boolean> => {
     if (masterWriteTimerRef.current !== null) {
       window.clearTimeout(masterWriteTimerRef.current);
       masterWriteTimerRef.current = null;
     }
 
-    const payload = pendingMasterPayloadRef.current;
-    if (!payload) return;
-    pendingMasterPayloadRef.current = null;
+    const slicesToWrite = Array.from(dirtyMasterSlicesRef.current);
+    if (slicesToWrite.length === 0) {
+      setHasPendingCloudWrite(false);
+      return true;
+    }
 
     if (isFirebaseConfigured && db) {
+      if (!initialHydrationDoneRef.current) {
+        setCloudWriteError({
+          code: 'not-hydrated',
+          message:
+            'Cloud connection has not finished loading yet. Waiting for live sync before saving to avoid overwriting shared data.',
+          timestamp: new Date().toISOString(),
+        });
+        return false;
+      }
+
+      const currentSnapshot = latestMasterSlicesRef.current;
+      const flushedSnapshots: Partial<Record<MasterSliceKey, unknown>> = {};
+      const partialUpdates: Record<string, unknown> = {
+        updatedAt: new Date().toISOString(),
+        updatedByClient: clientInstanceIdRef.current,
+      };
+
+      for (const slice of slicesToWrite) {
+        const val = currentSnapshot[slice];
+        flushedSnapshots[slice] = val;
+        partialUpdates[slice] =
+          slice === 'floorMapLayout'
+            ? sanitizeFloorMapLayout(val as FloorMapLayoutConfig)
+            : val;
+        inFlightMasterSlicesRef.current.add(slice);
+      }
+
+      const masterDocRef = doc(db, 'portalState', 'master');
+      const sanitizedPartial = stripUndefined(partialUpdates);
+
       try {
         setIsSyncing(true);
-        await setDoc(doc(db, 'portalState', 'master'), payload);
+        if (masterDocExistsRef.current) {
+          try {
+            await updateDoc(masterDocRef, sanitizedPartial);
+          } catch (updateErr) {
+            const code = String((updateErr as { code?: unknown })?.code || '');
+            if (code === 'not-found') {
+              await setDoc(masterDocRef, sanitizedPartial, { merge: true });
+              masterDocExistsRef.current = true;
+            } else {
+              throw updateErr;
+            }
+          }
+        } else {
+          await setDoc(masterDocRef, sanitizedPartial, { merge: true });
+          masterDocExistsRef.current = true;
+        }
+
+        for (const slice of slicesToWrite) {
+          inFlightMasterSlicesRef.current.delete(slice);
+          if (Object.is(latestMasterSlicesRef.current[slice], flushedSnapshots[slice])) {
+            dirtyMasterSlicesRef.current.delete(slice);
+            if (slice === 'locations') clearOutboxLocations();
+            if (slice === 'assets') clearOutboxAssets();
+          }
+        }
+
         setCloudConnected(true);
+        setCloudWriteError(null);
+
+        if (dirtyMasterSlicesRef.current.size > 0) {
+          setHasPendingCloudWrite(true);
+          masterWriteTimerRef.current = window.setTimeout(() => {
+            void flushPendingMasterWriteRef.current();
+          }, 250);
+        } else {
+          setHasPendingCloudWrite(false);
+        }
+        return true;
       } catch (err) {
-        console.error('Failed to write to Firestore:', err);
+        for (const slice of slicesToWrite) {
+          inFlightMasterSlicesRef.current.delete(slice);
+        }
+        console.error('Failed to write slice update to Firestore:', err);
         setCloudConnected(false);
+        setHasPendingCloudWrite(true);
+        setCloudWriteError(formatCloudWriteError(err));
+        return false;
       } finally {
         setIsSyncing(false);
       }
-      return;
     }
+
+    // Local Express /api/state fallback when Firebase is not configured
+    const currentSnapshot = latestMasterSlicesRef.current;
+    const payload = stripUndefined({
+      supplies: currentSnapshot.supplies,
+      locations: currentSnapshot.locations,
+      assets: currentSnapshot.assets,
+      areas: currentSnapshot.areas,
+      sections: currentSnapshot.sections,
+      storageTypes: currentSnapshot.storageTypes,
+      floorMapLayout: sanitizeFloorMapLayout(
+        currentSnapshot.floorMapLayout as FloorMapLayoutConfig
+      ),
+      flaggedItems: currentSnapshot.flaggedItems,
+      auditLogs: currentSnapshot.auditLogs,
+      substituteLinks: currentSnapshot.substituteLinks,
+      analyticsVersions: analyticsVersionsStateRef.current,
+      updatedAt: new Date().toISOString(),
+      updatedByClient: clientInstanceIdRef.current,
+    });
 
     try {
       await fetch('/api/state', {
@@ -859,31 +1315,54 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
+      dirtyMasterSlicesRef.current.clear();
+      setHasPendingCloudWrite(false);
+      return true;
     } catch {
-      // Offline
+      return false;
     }
   };
 
+  flushPendingMasterWriteRef.current = flushPendingMasterWrite;
+
+  const retryCloudSync = async (): Promise<boolean> => {
+    return flushPendingMasterWriteRef.current();
+  };
+
+  const dismissCloudWriteError = () => {
+    setCloudWriteError(null);
+  };
+
   useEffect(() => {
+    const unregisterPreReload = registerPreReloadFlushHook(async () => {
+      if (dirtyMasterSlicesRef.current.size > 0) {
+        await flushPendingMasterWriteRef.current();
+      }
+    });
+
     const handleVisibilityChange = () => {
-      if (document.visibilityState === 'hidden' && pendingMasterPayloadRef.current) {
-        void flushPendingMasterWrite();
+      if (document.visibilityState === 'hidden' && dirtyMasterSlicesRef.current.size > 0) {
+        void flushPendingMasterWriteRef.current();
       }
     };
     const handlePageHide = () => {
-      if (pendingMasterPayloadRef.current) {
-        void flushPendingMasterWrite();
+      if (dirtyMasterSlicesRef.current.size > 0) {
+        void flushPendingMasterWriteRef.current();
       }
     };
 
     document.addEventListener('visibilitychange', handleVisibilityChange);
     window.addEventListener('pagehide', handlePageHide);
     return () => {
+      unregisterPreReload();
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       window.removeEventListener('pagehide', handlePageHide);
       if (masterWriteTimerRef.current !== null) {
         window.clearTimeout(masterWriteTimerRef.current);
         masterWriteTimerRef.current = null;
+      }
+      if (dirtyMasterSlicesRef.current.size > 0) {
+        void flushPendingMasterWriteRef.current();
       }
     };
   }, []);
@@ -904,34 +1383,61 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       console.warn('Local storage sync error', e);
     }
 
-    if (!initialHydrationDoneRef.current) return;
-    if (skipNextCloudWriteRef.current) {
-      skipNextCloudWriteRef.current = false;
-      return;
-    }
-
-    pendingMasterPayloadRef.current = stripUndefined({
+    const currentSlices: Record<MasterSliceKey, unknown> = {
       supplies,
       locations,
       assets,
       areas,
       sections,
       storageTypes,
-      floorMapLayout: sanitizeFloorMapLayout(floorMapLayout),
+      floorMapLayout,
       flaggedItems,
       auditLogs,
       substituteLinks,
-      analyticsVersions: analyticsVersionsStateRef.current,
-      updatedAt: new Date().toISOString(),
-      updatedByClient: clientInstanceIdRef.current,
-    });
+    };
+
+    const changedSlices: MasterSliceKey[] = [];
+    for (const key of ALL_MASTER_SLICE_KEYS) {
+      if (!Object.is(currentSlices[key], prevMasterSlicesRef.current[key])) {
+        changedSlices.push(key);
+      }
+    }
+    prevMasterSlicesRef.current = currentSlices;
+
+    if (changedSlices.length === 0) return;
+
+    const localDirtySlices: MasterSliceKey[] = [];
+    for (const key of changedSlices) {
+      if (Object.is(currentSlices[key], lastRemoteSlicesRef.current[key])) {
+        delete lastRemoteSlicesRef.current[key];
+      } else {
+        localDirtySlices.push(key);
+      }
+    }
+
+    if (localDirtySlices.length === 0) return;
+
+    if (!initialHydrationDoneRef.current) {
+      if (isFirebaseConfigured && db) {
+        setCloudWriteError({
+          code: 'not-hydrated',
+          message:
+            'Cloud database has not finished syncing yet. Please wait for sync before editing so live shared data is protected.',
+          timestamp: new Date().toISOString(),
+        });
+      }
+      return;
+    }
+
+    localDirtySlices.forEach((slice) => dirtyMasterSlicesRef.current.add(slice));
+    setHasPendingCloudWrite(true);
 
     if (masterWriteTimerRef.current !== null) {
       window.clearTimeout(masterWriteTimerRef.current);
     }
 
     masterWriteTimerRef.current = window.setTimeout(() => {
-      void flushPendingMasterWrite();
+      void flushPendingMasterWriteRef.current();
     }, MASTER_WRITE_DEBOUNCE_MS);
   }, [
     supplies,
@@ -1028,20 +1534,13 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
               ...nextVersions,
             });
 
-            if (pendingMasterPayloadRef.current && masterWriteTimerRef.current !== null) {
-              pendingMasterPayloadRef.current = {
-                ...pendingMasterPayloadRef.current,
-                analyticsVersions: nextVersions,
-              };
-            } else {
-              await updateDoc(doc(db!, 'portalState', 'master'), {
-                analyticsVersions: nextVersions,
-                updatedAt: now,
-                updatedByClient: clientId,
-              }).catch(() => {
-                // Ignore if master document has not been created yet
-              });
-            }
+            await updateDoc(doc(db!, 'portalState', 'master'), {
+              analyticsVersions: nextVersions,
+              updatedAt: now,
+              updatedByClient: clientId,
+            }).catch(() => {
+              // Ignore if master document has not been created yet
+            });
           }
         } catch (err) {
           console.error('Failed to write compressed analytics to Firestore:', err);
@@ -1052,7 +1551,127 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     return () => window.clearTimeout(timer);
   }, [analyticsState]);
 
+  // Dedicated Firestore Location & Asset Audit Trail (portalState/locationAuditLog)
+  useEffect(() => {
+    let cancelled = false;
+    if (!isFirebaseConfigured || !db) {
+      locationAuditHydratedRef.current = true;
+      return;
+    }
+
+    const auditRef = doc(db, 'portalState', 'locationAuditLog');
+    void getDoc(auditRef)
+      .then((snap) => {
+        if (cancelled) return;
+        locationAuditHydratedRef.current = true;
+        if (snap.exists()) {
+          const remoteEvents = Array.isArray(snap.data().events)
+            ? (snap.data().events as LocationAuditEvent[])
+            : [];
+          if (remoteEvents.length > 0) {
+            setLocationAuditEvents((prev) => mergeLocationAuditLists(prev, remoteEvents));
+          }
+        }
+      })
+      .catch((err) => {
+        console.warn('Could not load locationAuditLog:', err);
+        locationAuditHydratedRef.current = true;
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        LOCATION_AUDIT_STORAGE_KEY,
+        JSON.stringify(locationAuditEvents.slice(0, MAX_LOCATION_AUDIT_EVENTS))
+      );
+    } catch {
+      // Ignore storage quota errors
+    }
+
+    if (!locationAuditDirtyRef.current || !isFirebaseConfigured || !db) return;
+
+    const timer = window.setTimeout(() => {
+      locationAuditDirtyRef.current = false;
+      const auditRef = doc(db!, 'portalState', 'locationAuditLog');
+      void setDoc(
+        auditRef,
+        stripUndefined({
+          events: latestLocationAuditRef.current.slice(0, MAX_LOCATION_AUDIT_EVENTS),
+          updatedAt: new Date().toISOString(),
+          updatedByClient: clientInstanceIdRef.current,
+        }),
+        { merge: true }
+      ).catch((err) => {
+        console.warn('Failed to persist locationAuditLog:', err);
+        locationAuditDirtyRef.current = true;
+      });
+    }, 800);
+
+    return () => window.clearTimeout(timer);
+  }, [locationAuditEvents]);
+
   const actorLabel = user?.displayName || user?.email || activeRole;
+  const isManagerActor =
+    authRole === 'Administrator' || authRole === 'Inventory Coordinator';
+
+  const recordLocationAudit = (
+    action: LocationAuditAction,
+    actionLabel: string,
+    details: string,
+    meta?: {
+      catalogNo?: string;
+      description?: string;
+      area?: string;
+      asset?: string;
+      beforeSummary?: string;
+      afterSummary?: string;
+    }
+  ) => {
+    const resolvedDesc =
+      meta?.description ||
+      (meta?.catalogNo
+        ? supplies.find(
+            (s) => s.catalogNo.toLowerCase() === meta.catalogNo!.toLowerCase()
+          )?.description
+        : undefined);
+
+    const entry: LocationAuditEvent = {
+      id: `laud-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      timestamp: new Date().toISOString(),
+      action,
+      actionLabel,
+      actor: actorLabel,
+      userRole: activeRole,
+      catalogNo: meta?.catalogNo,
+      description: resolvedDesc,
+      area: meta?.area,
+      asset: meta?.asset,
+      beforeSummary: meta?.beforeSummary,
+      afterSummary: meta?.afterSummary,
+      details,
+    };
+
+    locationAuditDirtyRef.current = true;
+    setLocationAuditEvents((prev) => mergeLocationAuditLists([entry], prev));
+  };
+
+  const exportLocationAuditCSV = () => {
+    const csv = buildLocationAuditCsv(locationAuditEvents);
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `ep-location-audit-trail-${new Date().toISOString().slice(0, 10)}.csv`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+  };
 
   const logAction = (
     action: string,
@@ -1138,6 +1757,60 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       `${archived ? 'Archived' : 'Restored'} ${catalogNo}`,
       catalogNo
     );
+    recordLocationAudit(
+      archived ? 'item_archived' : 'item_restored',
+      archived ? 'Item Archived' : 'Item Restored from Archive',
+      `${archived ? 'Archived' : 'Restored'} ${catalogNo} (${reason})`,
+      {
+        catalogNo,
+        beforeSummary: archived ? 'Active' : 'Archived',
+        afterSummary: archived ? `Archived (${reason})` : 'Active',
+      }
+    );
+  };
+
+  const restoreAllMappedArchivedSupplies = (): number => {
+    const mappedSet = buildActiveMappedCatalogSet(locations);
+    const targets = supplies.filter((s) => {
+      if (!s.isArchived) return false;
+      const catLower = s.catalogNo.trim().toLowerCase();
+      const baseLower = normalizeCatalogBase(s.catalogNo).toLowerCase();
+      return mappedSet.has(catLower) || (Boolean(baseLower) && mappedSet.has(baseLower));
+    });
+
+    if (targets.length === 0) return 0;
+
+    const targetKeys = new Set(targets.map((s) => s.catalogNo.toLowerCase()));
+    setSupplies((prev) =>
+      prev.map((s) =>
+        targetKeys.has(s.catalogNo.toLowerCase())
+          ? {
+              ...s,
+              isArchived: false,
+              archivedReason: undefined,
+              archivedAt: undefined,
+            }
+          : s
+      )
+    );
+
+    logAction(
+      'Mapped Archived Items Restored',
+      `Restored ${targets.length} auto-archived item(s) that had active mapped locations`
+    );
+    recordLocationAudit(
+      'item_restored',
+      'Bulk Restore Mapped Items',
+      `Restored ${targets.length} archived SKU(s) with active storage locations (${targets
+        .slice(0, 8)
+        .map((t) => t.catalogNo)
+        .join(', ')}${targets.length > 8 ? '…' : ''})`,
+      {
+        beforeSummary: `${targets.length} archived with active locations`,
+        afterSummary: `${targets.length} active & visible`,
+      }
+    );
+    return targets.length;
   };
 
   const batchUpdateSupplies = (
@@ -1294,14 +1967,24 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   };
 
   const runAutoArchiveSweep = (): number => {
-    const { nextSupplies, newlyArchivedCount } = applyAutoArchiveRule(supplies);
+    const mappedSet = buildActiveMappedCatalogSet(locations);
+    const { nextSupplies, newlyArchivedCount, protectedSkippedCount } = applyAutoArchiveRule(
+      supplies,
+      Date.now(),
+      mappedSet
+    );
     if (newlyArchivedCount > 0) {
       setSupplies(nextSupplies);
       logAction(
         '365-Day Auto-Archive',
-        `Auto-archived ${newlyArchivedCount} item(s) with no activity in >365 days`,
+        `Auto-archived ${newlyArchivedCount} unmapped item(s) with no activity in >365 days (${protectedSkippedCount} mapped item(s) protected)`,
         undefined,
         { autoArchivedCount: newlyArchivedCount }
+      );
+      recordLocationAudit(
+        'csv_sync_protected',
+        'Auto-Archive Sweep Protected Mapped Stock',
+        `Auto-archived ${newlyArchivedCount} unmapped item(s); protected ${protectedSkippedCount} actively mapped item(s) from archiving.`
       );
     }
     return newlyArchivedCount;
@@ -1531,27 +2214,182 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       lastVerified: new Date().toISOString(),
       verifiedBy: actorLabel,
     };
+    if (isManagerActor) {
+      recordOutboxLocation(newLoc);
+    }
     setLocations((prev) => [...prev, newLoc]);
+    const formatted = formatDynamicAddress(newLoc);
     logAction(
       'Location Assigned',
-      `Assigned ${loc.catalogNo} to ${loc.area} > ${loc.asset}`,
+      `Assigned ${loc.catalogNo} to ${formatted}`,
       loc.catalogNo
+    );
+    recordLocationAudit(
+      'location_added',
+      'Location Assigned',
+      `Assigned ${loc.catalogNo} to ${formatted}`,
+      {
+        catalogNo: loc.catalogNo,
+        area: loc.area,
+        asset: loc.asset,
+        afterSummary: formatted,
+      }
     );
     return newLoc;
   };
 
   const modifyLocation = (id: string, updates: Partial<SupplyLocation>) => {
+    const existing = locations.find((l) => l.id === id);
+    const updatedLoc: SupplyLocation | null = existing
+      ? { ...existing, ...updates, lastVerified: new Date().toISOString(), verifiedBy: actorLabel }
+      : null;
+
+    if (isManagerActor && updatedLoc) {
+      recordOutboxLocation(updatedLoc);
+    }
     setLocations((prev) =>
       prev.map((l) =>
-        l.id === id ? { ...l, ...updates, lastVerified: new Date().toISOString() } : l
+        l.id === id
+          ? { ...l, ...updates, lastVerified: new Date().toISOString(), verifiedBy: actorLabel }
+          : l
       )
     );
-    logAction('Location Modified', `Modified location ID ${id}`);
+    const beforeStr = existing ? formatDynamicAddress(existing) : id;
+    const afterStr = updatedLoc ? formatDynamicAddress(updatedLoc) : id;
+    logAction(
+      'Location Modified',
+      existing
+        ? `Updated ${existing.catalogNo}: ${beforeStr} → ${afterStr}`
+        : `Modified location ID ${id}`,
+      existing?.catalogNo
+    );
+    recordLocationAudit(
+      'location_modified',
+      'Location Modified',
+      existing
+        ? `Updated ${existing.catalogNo}: ${beforeStr} → ${afterStr}`
+        : `Modified location ID ${id}`,
+      {
+        catalogNo: existing?.catalogNo,
+        area: updatedLoc?.area || existing?.area,
+        asset: updatedLoc?.asset || existing?.asset,
+        beforeSummary: beforeStr,
+        afterSummary: afterStr,
+      }
+    );
   };
 
   const deactivateLocation = (id: string) => {
+    const existing = locations.find((l) => l.id === id);
     setLocations((prev) => prev.map((l) => (l.id === id ? { ...l, active: false } : l)));
-    logAction('Location Deactivated', `Deactivated location ID ${id}`);
+    const beforeStr = existing ? formatDynamicAddress(existing) : id;
+    logAction(
+      'Location Deactivated',
+      existing ? `Removed ${existing.catalogNo} from ${beforeStr}` : `Deactivated location ID ${id}`,
+      existing?.catalogNo
+    );
+    recordLocationAudit(
+      'location_deactivated',
+      'Location Deactivated',
+      existing ? `Removed ${existing.catalogNo} from ${beforeStr}` : `Deactivated location ID ${id}`,
+      {
+        catalogNo: existing?.catalogNo,
+        area: existing?.area,
+        asset: existing?.asset,
+        beforeSummary: beforeStr,
+        afterSummary: 'Deactivated (recoverable)',
+      }
+    );
+  };
+
+  const reactivateLocation = (id: string) => {
+    const existing = locations.find((l) => l.id === id);
+    if (!existing) return;
+    const restored: SupplyLocation = {
+      ...existing,
+      active: true,
+      lastVerified: new Date().toISOString(),
+      verifiedBy: actorLabel,
+    };
+    if (isManagerActor) {
+      recordOutboxLocation(restored);
+    }
+    setLocations((prev) => prev.map((l) => (l.id === id ? restored : l)));
+    const addr = formatDynamicAddress(restored);
+    logAction(
+      'Location Restored',
+      `Reactivated ${existing.catalogNo} at ${addr}`,
+      existing.catalogNo
+    );
+    recordLocationAudit(
+      'location_reactivated',
+      'Location Reactivated',
+      `Reactivated ${existing.catalogNo} at ${addr}`,
+      {
+        catalogNo: existing.catalogNo,
+        area: existing.area,
+        asset: existing.asset,
+        beforeSummary: 'Deactivated',
+        afterSummary: addr,
+      }
+    );
+  };
+
+  const syncLocalRecoveryToCloud = (): { locationsRestored: number; assetsRestored: number } => {
+    if (!localRecoveryItems) return { locationsRestored: 0, assetsRestored: 0 };
+
+    const outboxLike = {
+      locations: Object.fromEntries(localRecoveryItems.locations.map((l) => [l.id, l])),
+      assets: Object.fromEntries(
+        localRecoveryItems.assets.map((a) => [
+          `${a.area.trim().toLowerCase()}::${a.asset.trim().toLowerCase()}`,
+          a,
+        ])
+      ),
+      updatedAt: new Date().toISOString(),
+    };
+
+    const merged = mergeOutboxIntoRemote(locations, assets, outboxLike);
+    if (merged.recoveredLocations.length > 0) {
+      merged.recoveredLocations.forEach((l) => {
+        if (isManagerActor) recordOutboxLocation(l);
+      });
+      setLocations(merged.nextLocations);
+    }
+    if (merged.recoveredAssets.length > 0) {
+      merged.recoveredAssets.forEach((a) => {
+        if (isManagerActor) recordOutboxAsset(a);
+      });
+      setAssets(sortAssetListAlpha(merged.nextAssets, 'asc'));
+    }
+
+    writeStoredLocalRecovery(null);
+    setLocalRecoveryItems(null);
+
+    if (merged.recoveredLocations.length > 0 || merged.recoveredAssets.length > 0) {
+      logAction(
+        'Local Storage Recovery Synced',
+        `Synced ${merged.recoveredLocations.length} location(s) and ${merged.recoveredAssets.length} storage unit(s) from device local storage to cloud`
+      );
+      recordLocationAudit(
+        'local_recovery_synced',
+        'Local Storage Synced to Cloud',
+        `Restored ${merged.recoveredLocations.length} location(s) and ${merged.recoveredAssets.length} storage unit(s) from device localStorage.`,
+        {
+          afterSummary: `+${merged.recoveredLocations.length} locations, +${merged.recoveredAssets.length} units`,
+        }
+      );
+    }
+
+    return {
+      locationsRestored: merged.recoveredLocations.length,
+      assetsRestored: merged.recoveredAssets.length,
+    };
+  };
+
+  const dismissLocalRecovery = () => {
+    writeStoredLocalRecovery(null);
+    setLocalRecoveryItems(null);
   };
 
   const verifyLocation = (id: string, verifierName?: string) => {
@@ -1650,12 +2488,35 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       };
     }
 
-    setAssets((prev) => sortAssetListAlpha([...prev, { ...asset, asset: cleanName }], 'asc'));
+    const cleanAsset: Asset = { ...asset, asset: cleanName };
+    if (isManagerActor) {
+      recordOutboxAsset(cleanAsset);
+    }
+    setAssets((prev) => sortAssetListAlpha([...prev, cleanAsset], 'asc'));
     logAction('Asset Created', `Created asset ${cleanName} in ${asset.area}`);
+    recordLocationAudit(
+      'asset_created',
+      'Storage Unit Created',
+      `Created ${asset.assetType} "${cleanName}" in ${asset.area}`,
+      {
+        area: asset.area,
+        asset: cleanName,
+        afterSummary: `${asset.area} > ${cleanName} (${asset.assetType})`,
+      }
+    );
     return { success: true };
   };
 
   const toggleAssetActive = (area: string, assetName: string) => {
+    const existing = assets.find(
+      (a) =>
+        a.area.toLowerCase() === area.toLowerCase() &&
+        a.asset.toLowerCase() === assetName.toLowerCase()
+    );
+    const nextActive = existing ? !existing.active : true;
+    if (isManagerActor && existing && nextActive) {
+      recordOutboxAsset({ ...existing, active: true });
+    }
     setAssets((prev) =>
       prev.map((a) =>
         a.area.toLowerCase() === area.toLowerCase() &&
@@ -1665,6 +2526,17 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       )
     );
     logAction('Asset Status Toggled', `Toggled active state for ${assetName} in ${area}`);
+    recordLocationAudit(
+      'asset_toggled',
+      nextActive ? 'Storage Unit Reactivated' : 'Storage Unit Deactivated',
+      `${nextActive ? 'Reactivated' : 'Deactivated'} "${assetName}" in ${area}`,
+      {
+        area,
+        asset: assetName,
+        beforeSummary: existing?.active ? 'Active' : 'Inactive',
+        afterSummary: nextActive ? 'Active' : 'Inactive',
+      }
+    );
   };
 
   const renameAsset = (
@@ -1725,9 +2597,91 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       )
     );
 
+    // Keep linked floor-plan fixtures in sync when renaming a storage unit
+    setFloorMapLayout((prev) => {
+      const areaLower = area.trim().toLowerCase();
+      const oldLower = oldName.trim().toLowerCase();
+      let changed = false;
+      const next: FloorMapLayoutConfig = { ...prev };
+
+      for (const [zoneKey, zone] of Object.entries(prev)) {
+        if (!zone || !Array.isArray(zone.fixtures) || zone.fixtures.length === 0) continue;
+        const zoneMatchesArea =
+          zoneKey.trim().toLowerCase() === areaLower ||
+          (zone.parentArea || '').trim().toLowerCase() === areaLower;
+        if (!zoneMatchesArea) continue;
+
+        let zoneChanged = false;
+        const nextFixtures = zone.fixtures.map((fix) => {
+          const fixAssetLower = (fix.assetName || '').trim().toLowerCase();
+          const fixLabelLower = fix.label.trim().toLowerCase();
+          if (fixAssetLower === oldLower) {
+            zoneChanged = true;
+            return {
+              ...fix,
+              assetName: cleanNew,
+              label: fixLabelLower === oldLower ? cleanNew : fix.label,
+            };
+          }
+          if (!fix.assetName && fixLabelLower === oldLower) {
+            zoneChanged = true;
+            return {
+              ...fix,
+              assetName: cleanNew,
+              label: cleanNew,
+            };
+          }
+          return fix;
+        });
+
+        if (zoneChanged) {
+          changed = true;
+          next[zoneKey] = { ...zone, fixtures: nextFixtures };
+        }
+      }
+
+      return changed ? next : prev;
+    });
+
+    if (isManagerActor) {
+      const targetAsset = assets.find(
+        (a) =>
+          a.area.toLowerCase() === area.toLowerCase() &&
+          a.asset.toLowerCase() === oldName.toLowerCase()
+      );
+      if (targetAsset) {
+        recordOutboxAsset({ ...targetAsset, asset: cleanNew });
+      }
+      locations.forEach((loc) => {
+        if (
+          loc.active &&
+          loc.area.toLowerCase() === area.toLowerCase() &&
+          loc.asset.toLowerCase() === oldName.toLowerCase()
+        ) {
+          recordOutboxLocation({
+            ...loc,
+            asset: cleanNew,
+            lastVerified: now,
+            verifiedBy: actorLabel,
+          });
+        }
+      });
+    }
+
     logAction(
       'Asset Renamed',
       `Renamed "${oldName}" to "${cleanNew}" in ${area} (${updatedLocations} mapped items updated)`
+    );
+    recordLocationAudit(
+      'asset_renamed',
+      'Storage Unit Renamed',
+      `Renamed "${oldName}" to "${cleanNew}" in ${area} (${updatedLocations} mapped item(s) updated)`,
+      {
+        area,
+        asset: cleanNew,
+        beforeSummary: `${area} > ${oldName}`,
+        afterSummary: `${area} > ${cleanNew}`,
+      }
     );
     return { success: true, updatedLocations };
   };
@@ -1774,9 +2728,78 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       )
     );
 
+    // Unlink any blueprint fixture in the source area that still pointed to the moved asset
+    setFloorMapLayout((prev) => {
+      const fromLower = fromArea.trim().toLowerCase();
+      const assetLower = assetName.trim().toLowerCase();
+      let changed = false;
+      const next: FloorMapLayoutConfig = { ...prev };
+
+      for (const [zoneKey, zone] of Object.entries(prev)) {
+        if (!zone || !Array.isArray(zone.fixtures) || zone.fixtures.length === 0) continue;
+        const zoneMatchesFrom =
+          zoneKey.trim().toLowerCase() === fromLower ||
+          (zone.parentArea || '').trim().toLowerCase() === fromLower;
+        if (!zoneMatchesFrom) continue;
+
+        let zoneChanged = false;
+        const nextFixtures = zone.fixtures.map((fix) => {
+          if ((fix.assetName || '').trim().toLowerCase() === assetLower) {
+            zoneChanged = true;
+            const { assetName: _cleared, ...rest } = fix;
+            return rest;
+          }
+          return fix;
+        });
+
+        if (zoneChanged) {
+          changed = true;
+          next[zoneKey] = { ...zone, fixtures: nextFixtures };
+        }
+      }
+
+      return changed ? next : prev;
+    });
+
+    if (isManagerActor) {
+      const targetAsset = assets.find(
+        (a) =>
+          a.area.toLowerCase() === fromArea.toLowerCase() &&
+          a.asset.toLowerCase() === assetName.toLowerCase()
+      );
+      if (targetAsset) {
+        recordOutboxAsset({ ...targetAsset, area: toArea });
+      }
+      locations.forEach((loc) => {
+        if (
+          loc.active &&
+          loc.area.toLowerCase() === fromArea.toLowerCase() &&
+          loc.asset.toLowerCase() === assetName.toLowerCase()
+        ) {
+          recordOutboxLocation({
+            ...loc,
+            area: toArea,
+            lastVerified: now,
+            verifiedBy: actorLabel,
+          });
+        }
+      });
+    }
+
     logAction(
       'Asset Moved',
       `Moved ${assetName} from ${fromArea} to ${toArea} (${affectedLocations} mapped items updated)`
+    );
+    recordLocationAudit(
+      'asset_moved',
+      'Storage Unit Moved',
+      `Moved "${assetName}" from ${fromArea} to ${toArea} (${affectedLocations} mapped item(s) updated)`,
+      {
+        area: toArea,
+        asset: assetName,
+        beforeSummary: `${fromArea} > ${assetName}`,
+        afterSummary: `${toArea} > ${assetName}`,
+      }
     );
     return affectedLocations;
   };
@@ -1812,6 +2835,17 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     logAction(
       'Asset Deleted',
       `Deleted ${assetName} from ${area} (${deactivatedCount} location mappings unassigned)`
+    );
+    recordLocationAudit(
+      'asset_deleted',
+      'Storage Unit Deleted',
+      `Deleted "${assetName}" from ${area} (${deactivatedCount} location mapping(s) deactivated)`,
+      {
+        area,
+        asset: assetName,
+        beforeSummary: `${area} > ${assetName}`,
+        afterSummary: 'Deleted',
+      }
     );
     return deactivatedCount;
   };
@@ -2047,60 +3081,91 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     let addedCount = 0;
     let updatedCount = 0;
 
+    const activeMappedCatalogs = buildActiveMappedCatalogSet(locations);
+
     if (mode === 'replace') {
       const prevMetaByBaseCat = new Map<string, Supply>();
       baseSupplies.forEach((p) => {
         prevMetaByBaseCat.set(normalizeCatalogBase(p.catalogNo).toLowerCase(), p);
       });
 
-      const mergedReplace = deduplicateSupplies(
-        parsed.map((s) => {
-          const prior = prevMetaByBaseCat.get(normalizeCatalogBase(s.catalogNo).toLowerCase());
-          if (prior) {
-            diffs.push({
-              catalogNo: s.catalogNo,
-              description: s.description,
-              changeType: 'updated',
-              summary: `Replaced in catalog • Qty ${prior.quantityOnHand} → ${s.quantityOnHand}`,
-              category: s.category || prior.category,
-              manufacturer: s.manufacturer || prior.manufacturer,
-            });
-          } else {
-            diffs.push({
-              catalogNo: s.catalogNo,
-              description: s.description,
-              changeType: 'added',
-              summary: `Added in replace sync • Qty ${s.quantityOnHand}`,
-              category: s.category,
-              manufacturer: s.manufacturer,
-            });
-          }
+      const incomingBaseSet = new Set<string>();
+      const mappedReplace = parsed.map((s) => {
+        const baseKey = normalizeCatalogBase(s.catalogNo).toLowerCase();
+        incomingBaseSet.add(baseKey);
+        const prior = prevMetaByBaseCat.get(baseKey);
+        const isMapped =
+          activeMappedCatalogs.has(s.catalogNo.trim().toLowerCase()) ||
+          activeMappedCatalogs.has(baseKey) ||
+          (prior ? activeMappedCatalogs.has(prior.catalogNo.trim().toLowerCase()) : false);
 
-          return {
-            ...s,
-            alias: mergeAliasStrings(prior?.alias, s.alias),
-            category: s.category || prior?.category,
-            criticalityTier: prior?.criticalityTier ?? s.criticalityTier,
-            rgCritical: prior?.rgCritical ?? s.rgCritical,
-            isTrunkStock: prior?.isTrunkStock ?? s.isTrunkStock,
-            isResearch: prior?.isResearch ?? s.isResearch,
-            hasNoLocation: prior?.hasNoLocation ?? s.hasNoLocation,
-            nonBillable: prior?.nonBillable ?? s.nonBillable,
-            ifuUrl: prior?.ifuUrl ?? s.ifuUrl,
-            lastUsedDate: prior?.lastUsedDate ?? s.lastUsedDate,
-            lastOrderDate: prior?.lastOrderDate ?? s.lastOrderDate,
-            lastReceiptDate: prior?.lastReceiptDate ?? s.lastReceiptDate,
-            dateFirstAdded: prior?.dateFirstAdded ?? s.dateFirstAdded,
-            isArchived: prior?.isArchived ?? s.isArchived,
-            archivedReason: prior?.archivedReason ?? s.archivedReason,
-            archivedAt: prior?.archivedAt ?? s.archivedAt,
-            lifecycleStatus: prior?.lifecycleStatus ?? s.lifecycleStatus,
-            backorderEta: prior?.backorderEta ?? s.backorderEta,
-            backorderNote: prior?.backorderNote ?? s.backorderNote,
-            replacedByCatalogNo: prior?.replacedByCatalogNo ?? s.replacedByCatalogNo,
-          };
-        })
-      );
+        if (prior) {
+          diffs.push({
+            catalogNo: prior.catalogNo,
+            description: s.description,
+            changeType: 'updated',
+            summary: `Replaced in catalog • Qty ${prior.quantityOnHand} → ${s.quantityOnHand}`,
+            category: s.category || prior.category,
+            manufacturer: s.manufacturer || prior.manufacturer,
+          });
+        } else {
+          diffs.push({
+            catalogNo: s.catalogNo,
+            description: s.description,
+            changeType: 'added',
+            summary: `Added in replace sync • Qty ${s.quantityOnHand}`,
+            category: s.category,
+            manufacturer: s.manufacturer,
+          });
+        }
+
+        return {
+          ...s,
+          // Preserve exact prior catalogNo for mapped items so location links never detach on formatting changes
+          catalogNo: prior && isMapped ? prior.catalogNo : s.catalogNo,
+          alias: mergeAliasStrings(prior?.alias, s.alias),
+          category: s.category || prior?.category,
+          criticalityTier: prior?.criticalityTier ?? s.criticalityTier,
+          rgCritical: prior?.rgCritical ?? s.rgCritical,
+          isTrunkStock: prior?.isTrunkStock ?? s.isTrunkStock,
+          isResearch: prior?.isResearch ?? s.isResearch,
+          hasNoLocation: prior?.hasNoLocation ?? s.hasNoLocation,
+          nonBillable: prior?.nonBillable ?? s.nonBillable,
+          ifuUrl: prior?.ifuUrl ?? s.ifuUrl,
+          lastUsedDate: prior?.lastUsedDate ?? s.lastUsedDate,
+          lastOrderDate: prior?.lastOrderDate ?? s.lastOrderDate,
+          lastReceiptDate: prior?.lastReceiptDate ?? s.lastReceiptDate,
+          dateFirstAdded: prior?.dateFirstAdded ?? s.dateFirstAdded,
+          isArchived: isMapped ? false : (prior?.isArchived ?? s.isArchived),
+          archivedReason: isMapped ? undefined : (prior?.archivedReason ?? s.archivedReason),
+          archivedAt: isMapped ? undefined : (prior?.archivedAt ?? s.archivedAt),
+          lifecycleStatus: prior?.lifecycleStatus ?? s.lifecycleStatus,
+          backorderEta: prior?.backorderEta ?? s.backorderEta,
+          backorderNote: prior?.backorderNote ?? s.backorderNote,
+          replacedByCatalogNo: prior?.replacedByCatalogNo ?? s.replacedByCatalogNo,
+        };
+      });
+
+      // CRITICAL PROTECTION: Never drop a previously mapped item during a Replace-mode CSV upload
+      const preservedMappedSupplies: Supply[] = [];
+      for (const prior of baseSupplies) {
+        const baseKey = normalizeCatalogBase(prior.catalogNo).toLowerCase();
+        if (incomingBaseSet.has(baseKey)) continue;
+        if (
+          activeMappedCatalogs.has(prior.catalogNo.trim().toLowerCase()) ||
+          activeMappedCatalogs.has(baseKey)
+        ) {
+          preservedMappedSupplies.push({
+            ...prior,
+            quantityOnHand: 0,
+            isArchived: false,
+            archivedReason: undefined,
+            archivedAt: undefined,
+          });
+        }
+      }
+
+      const mergedReplace = deduplicateSupplies([...mappedReplace, ...preservedMappedSupplies]);
 
       addedCount = mergedReplace.length;
       return {
@@ -2124,8 +3189,11 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
       if (idx !== -1) {
         const existing = next[idx];
+        const isMapped =
+          activeMappedCatalogs.has(existing.catalogNo.trim().toLowerCase()) ||
+          activeMappedCatalogs.has(incomingBase);
         diffs.push({
-          catalogNo: s.catalogNo,
+          catalogNo: existing.catalogNo,
           description: s.description,
           changeType: 'updated',
           summary: `Qty ${existing.quantityOnHand} → ${s.quantityOnHand}`,
@@ -2135,6 +3203,8 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         next[idx] = {
           ...existing,
           ...s,
+          // Keep existing catalogNo on mapped items so location links stay exact
+          catalogNo: isMapped ? existing.catalogNo : s.catalogNo,
           category: s.category || existing.category,
           productId: mergeProductIdStrings(existing.productId, s.productId),
           alias: mergeAliasStrings(existing.alias, s.alias),
@@ -2278,7 +3348,8 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
     const res = applyMainInventoryCSV(supplies, csvText, mode);
     if (res.errors.length === 0 || res.added > 0 || res.updated > 0) {
-      const swept = applyAutoArchiveRule(res.nextSupplies);
+      const mappedSet = buildActiveMappedCatalogSet(locations);
+      const swept = applyAutoArchiveRule(res.nextSupplies, Date.now(), mappedSet);
       setSupplies(swept.nextSupplies);
       const todaySnap = buildDailySnapshot(swept.nextSupplies, getTodayDateString());
       markAnalyticsDirty('analytics');
@@ -2491,7 +3562,8 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       }
     }
 
-    const swept = applyAutoArchiveRule(workingSupplies);
+    const mappedSet = buildActiveMappedCatalogSet(locations);
+    const swept = applyAutoArchiveRule(workingSupplies, Date.now(), mappedSet);
     setSupplies(swept.nextSupplies);
     if (touchedSlices.size > 0) {
       markAnalyticsDirty(...Array.from(touchedSlices));
@@ -2741,6 +3813,17 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       analyticsState,
       isSyncing,
       cloudConnected,
+      cloudWriteError,
+      hasPendingCloudWrite,
+      retryCloudSync,
+      dismissCloudWriteError,
+      locationAuditEvents,
+      localRecoveryItems,
+      syncLocalRecoveryToCloud,
+      dismissLocalRecovery,
+      reactivateLocation,
+      restoreAllMappedArchivedSupplies,
+      exportLocationAuditCSV,
       quickAdjustQuantity,
       updateSupply,
       setSupplyArchived,
@@ -2800,6 +3883,10 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       analyticsState,
       isSyncing,
       cloudConnected,
+      cloudWriteError,
+      hasPendingCloudWrite,
+      locationAuditEvents,
+      localRecoveryItems,
     ]
   );
 

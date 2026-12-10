@@ -12,6 +12,7 @@ export type LifecycleStatus =
 
 export type SubstituteRelationType =
   | 'direct_equivalent'
+  | 'backup_only'
   | 'conditional_swap'
   | 'permanent_successor';
 
@@ -159,6 +160,43 @@ export interface AuditLogEntry {
   meta?: AuditLogMeta;
 }
 
+export type LocationAuditAction =
+  | 'location_added'
+  | 'location_modified'
+  | 'location_deactivated'
+  | 'location_reactivated'
+  | 'asset_created'
+  | 'asset_renamed'
+  | 'asset_moved'
+  | 'asset_toggled'
+  | 'asset_deleted'
+  | 'item_archived'
+  | 'item_restored'
+  | 'local_recovery_synced'
+  | 'csv_sync_protected';
+
+export interface LocationAuditEvent {
+  id: string;
+  timestamp: string;
+  action: LocationAuditAction;
+  actionLabel: string;
+  actor: string;
+  userRole: UserRole;
+  catalogNo?: string;
+  description?: string;
+  area?: string;
+  asset?: string;
+  beforeSummary?: string;
+  afterSummary?: string;
+  details: string;
+}
+
+export interface LocalStorageRecoveryPayload {
+  locations: SupplyLocation[];
+  assets: Asset[];
+  capturedAt: string;
+}
+
 export interface HierarchyDefinition {
   areas: string[];
   sections: string[];
@@ -224,6 +262,11 @@ export interface LotSummary {
 
 export interface StockedInstantAddEvent {
   date: string;
+  time?: string;
+  timestampMs?: number;
+  txType?: string;
+  techName?: string;
+  room?: string;
   catalogNo: string;
   description: string;
   qty: number;
@@ -245,6 +288,46 @@ export interface PhysicianDayCluster {
   date: string;
   leadPhysician: string;
   catalogCounts: Record<string, number>;
+}
+
+export interface PhysicianTransactionEvent {
+  id: string;
+  date: string; // YYYY-MM-DD
+  time?: string; // HH:MM or HH:MM:SS (24h)
+  timestampMs?: number;
+  catalogNo: string;
+  description: string;
+  txType: string;
+  qty: number;
+  leadPhysician: string;
+  techName?: string;
+  room?: string;
+  lotNo?: string;
+  synthetic?: boolean; // true when reconstructed from legacy day clusters without scan timestamps
+}
+
+export type SingleUseAnchorClass =
+  | 'ablation_catheter'
+  | 'ice_catheter'
+  | 'generator'
+  | 'laao_device';
+
+export interface PhysicianEncounter {
+  id: string;
+  leadPhysician: string;
+  date: string;
+  startTime?: string;
+  endTime?: string;
+  startMs?: number;
+  endMs?: number;
+  techNames: string[];
+  rooms: string[];
+  anchorItems: (PhysicianTransactionEvent & { anchorClass: SingleUseAnchorClass })[];
+  events: PhysicianTransactionEvent[];
+  needsReview: boolean;
+  reviewReason?: string;
+  groupingSignals: string[];
+  isDayFallback?: boolean;
 }
 
 export interface LoanerActivityEvent {
@@ -278,6 +361,7 @@ export interface DailyTransactionRollup {
   stockedInstantAdds: StockedInstantAddEvent[];
   wasteEvents: TransactionWasteEvent[];
   physicianClusters: PhysicianDayCluster[];
+  physicianEvents?: PhysicianTransactionEvent[];
   loanerEvents: LoanerActivityEvent[];
 }
 

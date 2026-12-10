@@ -157,18 +157,30 @@ export function isItemInactiveOver365Days(
 
 /**
  * Evaluates the 365-day auto-archive rule across a supply list.
- * Items meeting the 365-day inactivity threshold are marked isArchived = true.
+ * Items meeting the 365-day inactivity threshold are marked isArchived = true,
+ * UNLESS they are protected (e.g., they have an active mapped storage location).
  */
 export function applyAutoArchiveRule(
   list: Supply[],
-  nowMs: number = Date.now()
-): { nextSupplies: Supply[]; newlyArchivedCount: number } {
+  nowMs: number = Date.now(),
+  protectedCatalogs?: Set<string>
+): { nextSupplies: Supply[]; newlyArchivedCount: number; protectedSkippedCount: number } {
   let newlyArchivedCount = 0;
+  let protectedSkippedCount = 0;
   const archivedAtIso = new Date(nowMs).toISOString();
 
   const nextSupplies = list.map((item) => {
     if (item.isArchived) return item;
     if (isItemInactiveOver365Days(item, nowMs)) {
+      const catLower = item.catalogNo.trim().toLowerCase();
+      const baseLower = normalizeCatalogBase(item.catalogNo).toLowerCase();
+      if (
+        protectedCatalogs &&
+        (protectedCatalogs.has(catLower) || (baseLower && protectedCatalogs.has(baseLower)))
+      ) {
+        protectedSkippedCount++;
+        return item;
+      }
       newlyArchivedCount++;
       return {
         ...item,
@@ -180,7 +192,7 @@ export function applyAutoArchiveRule(
     return item;
   });
 
-  return { nextSupplies, newlyArchivedCount };
+  return { nextSupplies, newlyArchivedCount, protectedSkippedCount };
 }
 
 /**
@@ -192,12 +204,37 @@ export async function readSpreadsheetFileAsCSV(file: File): Promise<string> {
 
   if (fileName.endsWith('.xlsx') || fileName.endsWith('.xls')) {
     const arrayBuffer = await file.arrayBuffer();
-    const workbook = XLSX.read(arrayBuffer, { type: 'array' });
+    const workbook = XLSX.read(arrayBuffer, { type: 'array', cellDates: true });
     const firstSheetName = workbook.SheetNames[0];
     if (!firstSheetName) {
       throw new Error('Excel workbook contains no sheets.');
     }
     const worksheet = workbook.Sheets[firstSheetName];
+
+    // Preserve full date+time values on Excel serial date cells before CSV conversion
+    // (default sheet_to_csv follows Excel display formats like m/d/yy which silently drop clock times)
+    for (const addr of Object.keys(worksheet)) {
+      if (addr.startsWith('!')) continue;
+      const cell = worksheet[addr];
+      if (!cell || cell.t !== 'd' || !(cell.v instanceof Date) || Number.isNaN(cell.v.getTime())) {
+        continue;
+      }
+      const d = cell.v;
+      const y = d.getFullYear();
+      const mo = String(d.getMonth() + 1).padStart(2, '0');
+      const dy = String(d.getDate()).padStart(2, '0');
+      const hh = d.getHours();
+      const mm = d.getMinutes();
+      const ss = d.getSeconds();
+      const formatted =
+        hh !== 0 || mm !== 0 || ss !== 0
+          ? `${y}-${mo}-${dy} ${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}:${String(ss).padStart(2, '0')}`
+          : `${y}-${mo}-${dy}`;
+      cell.t = 's';
+      cell.v = formatted;
+      cell.w = formatted;
+    }
+
     return XLSX.utils.sheet_to_csv(worksheet, { blankrows: false });
   }
 

@@ -53,6 +53,9 @@ import {
 import { QuickSearchBar } from '../common/QuickSearchBar';
 import { AssignLocationModal } from './AssignLocationModal';
 import { SubstituteDrawer } from '../substitutes/SubstituteDrawer';
+import { PhysicianTransactionsModal } from '../common/PhysicianTransactionsModal';
+import type { FocusedMapTarget } from './DepartmentMapView';
+import { getBackupSubStatus } from '../../utils/substituteHelpers';
 
 interface ProductDetailViewProps {
   catalogNo: string;
@@ -60,6 +63,7 @@ interface ProductDetailViewProps {
   onOpenProduct: (catalogNo: string) => void;
   onSearchSubmit: (query: string, includeArchived?: boolean) => void;
   onFilterByPhysician: (physicianName: string) => void;
+  onLocateOnMap?: (target: FocusedMapTarget) => void;
   onOpenBarcodeScanner: () => void;
   onOpenLabelScanner: () => void;
 }
@@ -70,6 +74,7 @@ export const ProductDetailView: React.FC<ProductDetailViewProps> = ({
   onOpenProduct,
   onSearchSubmit,
   onFilterByPhysician,
+  onLocateOnMap,
   onOpenBarcodeScanner,
   onOpenLabelScanner,
 }) => {
@@ -103,6 +108,7 @@ export const ProductDetailView: React.FC<ProductDetailViewProps> = ({
 
   const [subDrawerOpen, setSubDrawerOpen] = useState(false);
   const [subDrawerInitialMode, setSubDrawerInitialMode] = useState<'swap' | 'lifecycle'>('swap');
+  const [selectedPhysicianModal, setSelectedPhysicianModal] = useState<string | null>(null);
 
   const [editingProductId, setEditingProductId] = useState(false);
   const [productIdDraft, setProductIdDraft] = useState('');
@@ -253,8 +259,9 @@ export const ProductDetailView: React.FC<ProductDetailViewProps> = ({
 
     for (const rollup of analyticsState.transactionRollups || []) {
       const txItem = rollup.items[catKey];
-      if (txItem && txItem.used > 0) {
-        rollingUsed += txItem.used;
+      const txTotal = (txItem?.used || 0) + (txItem?.wasteAttempted || 0);
+      if (txTotal > 0) {
+        rollingUsed += txTotal;
         if (!latestTxUsedDate || rollup.date > latestTxUsedDate) {
           latestTxUsedDate = rollup.date;
         }
@@ -266,6 +273,19 @@ export const ProductDetailView: React.FC<ProductDetailViewProps> = ({
             cluster.leadPhysician,
             (physicianMap.get(cluster.leadPhysician) || 0) + count
           );
+          if (!latestTxUsedDate || rollup.date > latestTxUsedDate) {
+            latestTxUsedDate = rollup.date;
+          }
+        }
+      }
+      for (const w of rollup.wasteEvents || []) {
+        if (w.bucket !== 'opened_attempted') continue;
+        if (w.catalogNo.trim().toUpperCase() !== catKey) continue;
+        if (w.leadPhysician) {
+          physicianMap.set(
+            w.leadPhysician,
+            (physicianMap.get(w.leadPhysician) || 0) + (w.qty || 1)
+          );
         }
       }
     }
@@ -275,6 +295,13 @@ export const ProductDetailView: React.FC<ProductDetailViewProps> = ({
       .sort((a, b) => b.count - a.count)
       .slice(0, 8);
 
+    const sumPhysicianUsage = Array.from(physicianMap.values()).reduce((sum, n) => sum + n, 0);
+    const effectiveTotalUsage = Math.max(
+      pacing?.totalUsage || 0,
+      rollingUsed,
+      sumPhysicianUsage
+    );
+
     const lastDateUsed =
       latestTxUsedDate && pacing?.lastDateUsed
         ? latestTxUsedDate > pacing.lastDateUsed
@@ -282,18 +309,34 @@ export const ProductDetailView: React.FC<ProductDetailViewProps> = ({
           : pacing.lastDateUsed
         : latestTxUsedDate || pacing?.lastDateUsed || supply.lastUsedDate;
 
+    const lastOrderDate = supply.lastOrderDate || pacing?.lastOrderDate;
     const lastReceiptDate = supply.lastReceiptDate || pacing?.lastReceiptDate;
     const dateFirstAdded = supply.dateFirstAdded || pacing?.dateFirstAdded;
 
     return {
       lastDateUsed,
+      lastOrderDate,
       lastReceiptDate,
       totalHistoricalUsage: pacing?.totalUsage,
+      effectiveTotalUsage,
       rollingUsed,
       dateFirstAdded,
       topPhysicians,
     };
   }, [supply, analyticsState.usagePacing, analyticsState.transactionRollups]);
+
+  const backupSubStatus = useMemo(
+    () =>
+      supply
+        ? getBackupSubStatus(supply.catalogNo, supplies, substituteLinks)
+        : {
+            isBackupSub: false,
+            isActiveForReporting: true,
+            primaryItems: [],
+            activeBackorderPrimaries: [],
+          },
+    [supply, supplies, substituteLinks]
+  );
 
   if (!supply) {
     return (
@@ -665,6 +708,44 @@ export const ProductDetailView: React.FC<ProductDetailViewProps> = ({
             )}
           </div>
 
+          {backupSubStatus.isBackupSub && (
+            <div
+              className={`rounded-2xl p-3 border text-xs flex items-start justify-between gap-2 flex-wrap ${
+                backupSubStatus.isActiveForReporting
+                  ? 'bg-amber-50 border-amber-300 text-amber-950'
+                  : 'bg-slate-100/90 border-slate-300 text-slate-700'
+              }`}
+            >
+              <div className="space-y-0.5 min-w-0 flex-1">
+                <div className="font-extrabold flex items-center gap-1.5 flex-wrap">
+                  <span>
+                    {backupSubStatus.isActiveForReporting
+                      ? 'Backup Substitute · Activated (Primary on Backorder)'
+                      : 'Backup Substitute (Backorder Only)'}
+                  </span>
+                </div>
+                <p className="text-[11px] opacity-90">
+                  {backupSubStatus.isActiveForReporting
+                    ? 'Active in Huddle, burn, and forecast reporting while the primary item is on backorder.'
+                    : 'Not kept in regular inventory; excluded from Huddle, burn, and forecast reports unless the primary item is marked Backordered.'}
+                </p>
+              </div>
+              <div className="flex items-center gap-1.5 flex-wrap shrink-0">
+                {backupSubStatus.primaryItems.map((p) => (
+                  <button
+                    key={p.catalogNo}
+                    type="button"
+                    onClick={() => handleSelectSearchResult(p.catalogNo)}
+                    className="px-2.5 py-1 rounded-lg bg-white hover:bg-blue-50 border border-slate-300 text-[#0078D4] font-bold text-[11px] flex items-center gap-1 transition"
+                  >
+                    <span>Primary: {p.catalogNo}</span>
+                    <ArrowRight className="w-3 h-3" />
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
           {supply.hasNoLocation && activeLocations.length === 0 ? (
             <div className="bg-zinc-100/90 rounded-2xl p-3.5 border border-zinc-300 flex items-center justify-between gap-3 flex-wrap">
               <div className="flex items-center gap-2.5">
@@ -673,10 +754,11 @@ export const ProductDetailView: React.FC<ProductDetailViewProps> = ({
                 </div>
                 <div>
                   <p className="text-xs sm:text-sm font-extrabold text-zinc-900">
-                    No Physical Location (Virtual / Billing SKU)
+                    No Assigned EP Location
                   </p>
                   <p className="text-[11px] text-zinc-600">
-                    Used for encounter billing/bundles; excluded from physical shelf mapping.
+                    Stored in Cath Lab/IR, rep-supplied trunk stock, research study supply, trial
+                    item without a permanent bin, or virtual/billing SKU.
                   </p>
                 </div>
               </div>
@@ -738,17 +820,50 @@ export const ProductDetailView: React.FC<ProductDetailViewProps> = ({
                   >
                     <div className="flex items-start justify-between gap-3">
                       <div className="flex items-start gap-2.5 min-w-0 flex-1">
-                        <div className="w-8 h-8 rounded-xl bg-emerald-50 text-emerald-600 flex items-center justify-center shrink-0 mt-0.5">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onLocateOnMap?.({
+                              catalogNo: supply.catalogNo,
+                              description: supply.description,
+                              area: loc.area,
+                              asset: loc.asset,
+                              address: formattedAddress,
+                            })
+                          }
+                          title="Jump to Department Floor Map and pin this location"
+                          aria-label={`Locate ${formattedAddress} on Department Floor Map`}
+                          className="w-9 h-9 rounded-xl bg-emerald-50 hover:bg-emerald-600 text-emerald-600 hover:text-white border border-emerald-200 hover:border-emerald-600 flex items-center justify-center shrink-0 mt-0.5 active:scale-95 transition shadow-2xs cursor-pointer"
+                        >
                           <MapPin className="w-4 h-4" />
-                        </div>
+                        </button>
                         <div className="min-w-0 flex-1">
-                          {activeLocations.length > 1 && (
-                            <span className="inline-block text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded bg-blue-50 text-[#0078D4] mb-1">
-                              {index === 0
-                                ? 'Primary Storage'
-                                : `Location #${index + 1}`}
-                            </span>
-                          )}
+                          <div className="flex items-center gap-1.5 flex-wrap mb-0.5">
+                            {activeLocations.length > 1 && (
+                              <span className="inline-block text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded bg-blue-50 text-[#0078D4]">
+                                {index === 0
+                                  ? 'Primary Storage'
+                                  : `Location #${index + 1}`}
+                              </span>
+                            )}
+                            {onLocateOnMap && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onLocateOnMap({
+                                    catalogNo: supply.catalogNo,
+                                    description: supply.description,
+                                    area: loc.area,
+                                    asset: loc.asset,
+                                    address: formattedAddress,
+                                  })
+                                }
+                                className="text-[10px] font-bold text-emerald-700 hover:underline"
+                              >
+                                Show on Floor Map →
+                              </button>
+                            )}
+                          </div>
                           <div className="text-base sm:text-lg font-extrabold text-gray-900 leading-snug">
                             {formattedAddress}
                           </div>
@@ -997,7 +1112,7 @@ export const ProductDetailView: React.FC<ProductDetailViewProps> = ({
                     {
                       id: 'nolocation',
                       label: 'No Location',
-                      hint: 'No Location: Virtual/billing SKU (e.g., PPPR bundle charge) with no physical shelf.',
+                      hint: 'No Location: Stored in Cath Lab or IR without an EP bin, rep-supplied trunk stock, research study supply, trial item without a permanent location, or virtual/billing SKU.',
                       active: Boolean(supply.hasNoLocation),
                       activeCls: 'bg-zinc-700 text-white border-zinc-700',
                       icon: MapPinOff,
@@ -1267,14 +1382,6 @@ export const ProductDetailView: React.FC<ProductDetailViewProps> = ({
               </div>
             )}
 
-            {/* CLINICAL NOTES */}
-            {supply.notes && (
-              <div className="p-3 bg-white rounded-2xl text-xs text-gray-600 border border-gray-200/80">
-                <span className="font-bold text-gray-800">Clinical Notes: </span>
-                {supply.notes}
-              </div>
-            )}
-
             {/* 4. LOCATION VERIFICATION */}
             {activeLocations.length > 0 && (
               <div className="space-y-2">
@@ -1408,68 +1515,78 @@ export const ProductDetailView: React.FC<ProductDetailViewProps> = ({
 
             {/* 5. HISTORICAL & PHYSICIAN USAGE */}
             {usageHistory && (
-              <div className="p-3.5 bg-white rounded-2xl border border-blue-200/80 space-y-2.5 text-xs">
+              <div className="p-3.5 bg-white rounded-2xl border border-blue-200/80 space-y-3 text-xs">
                 <div className="flex items-center justify-between gap-2 flex-wrap">
                   <span className="font-extrabold text-gray-900 flex items-center gap-1.5">
                     <Activity className="w-4 h-4 text-[#0078D4]" />
                     Historical &amp; Physician Usage
                   </span>
                   {usageHistory.dateFirstAdded && (
-                    <span className="text-[11px] text-gray-500">
+                    <span className="text-[11px] text-gray-500 tabular-nums">
                       First Added: <strong>{usageHistory.dateFirstAdded}</strong>
                     </span>
                   )}
                 </div>
 
+                {/* Recent Physician Usage moved ABOVE date KPIs with Total Usage inline */}
+                <div className="space-y-1.5 pb-2.5 border-b border-gray-100">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <span className="text-[10px] font-extrabold uppercase tracking-wider text-gray-500 flex items-center gap-1">
+                      <Users className="w-3.5 h-3.5 text-[#0078D4]" />
+                      Recent Physician Usage (tap for transactions &amp; encounters)
+                    </span>
+                    <span className="text-[11px] font-extrabold text-[#0078D4] tabular-nums">
+                      Total Usage: {usageHistory.effectiveTotalUsage} ea
+                    </span>
+                  </div>
+
+                  {usageHistory.topPhysicians.length > 0 ? (
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      {usageHistory.topPhysicians.map((doc) => (
+                        <button
+                          key={doc.name}
+                          type="button"
+                          onClick={() => setSelectedPhysicianModal(doc.name)}
+                          className="px-2.5 py-1 rounded-full bg-blue-50 hover:bg-blue-100 text-blue-900 border border-blue-200/80 font-semibold text-[11px] transition tabular-nums"
+                        >
+                          {doc.name}: <strong>{doc.count}</strong>
+                        </button>
+                      ))}
+                    </div>
+                  ) : (
+                    <p className="text-[11px] text-gray-400 italic">
+                      No recent physician-attributed scans in loaded Transaction Detail history.
+                    </p>
+                  )}
+                </div>
+
+                {/* 3-Column Date Strip: Last Used | Last Ordered | Last Received */}
                 <div className="grid grid-cols-3 gap-2">
                   <div className="p-2.5 rounded-xl bg-slate-50 border border-gray-200/70">
                     <span className="block text-[10px] font-bold uppercase text-gray-400">
                       Last Used
                     </span>
-                    <span className="font-mono font-extrabold text-gray-900">
+                    <span className="font-mono font-extrabold text-gray-900 tabular-nums">
                       {usageHistory.lastDateUsed || 'No record'}
                     </span>
                   </div>
                   <div className="p-2.5 rounded-xl bg-slate-50 border border-gray-200/70">
                     <span className="block text-[10px] font-bold uppercase text-gray-400">
-                      Total Usage
+                      Last Ordered
                     </span>
-                    <span className="font-extrabold text-[#0078D4]">
-                      {usageHistory.totalHistoricalUsage !== undefined
-                        ? `${usageHistory.totalHistoricalUsage} ea`
-                        : `${usageHistory.rollingUsed} ea (recent)`}
+                    <span className="font-mono font-extrabold text-gray-900 tabular-nums">
+                      {usageHistory.lastOrderDate || 'No record'}
                     </span>
                   </div>
                   <div className="p-2.5 rounded-xl bg-slate-50 border border-gray-200/70">
                     <span className="block text-[10px] font-bold uppercase text-gray-400">
                       Last Received
                     </span>
-                    <span className="font-mono font-extrabold text-gray-900">
+                    <span className="font-mono font-extrabold text-gray-900 tabular-nums">
                       {usageHistory.lastReceiptDate || 'No record'}
                     </span>
                   </div>
                 </div>
-
-                {usageHistory.topPhysicians.length > 0 && (
-                  <div className="pt-1 border-t border-gray-100 space-y-1.5">
-                    <span className="text-[10px] font-extrabold uppercase tracking-wider text-gray-500 flex items-center gap-1">
-                      <Users className="w-3.5 h-3.5 text-[#0078D4]" />
-                      Recent Physician Usage (tap to view all items)
-                    </span>
-                    <div className="flex items-center gap-1.5 flex-wrap">
-                      {usageHistory.topPhysicians.map((doc) => (
-                        <button
-                          key={doc.name}
-                          type="button"
-                          onClick={() => onFilterByPhysician(doc.name)}
-                          className="px-2.5 py-1 rounded-full bg-blue-50 hover:bg-blue-100 text-blue-900 border border-blue-200/80 font-semibold text-[11px] transition"
-                        >
-                          {doc.name}: <strong>{doc.count}</strong>
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                )}
               </div>
             )}
           </div>
@@ -1485,6 +1602,19 @@ export const ProductDetailView: React.FC<ProductDetailViewProps> = ({
         onClose={() => setSubDrawerOpen(false)}
         onOpenProduct={handleSelectSearchResult}
       />
+
+      {/* Physician Transactions & Encounters Modal */}
+      {selectedPhysicianModal && (
+        <PhysicianTransactionsModal
+          key={`${selectedPhysicianModal}-${supply.catalogNo}`}
+          physicianName={selectedPhysicianModal}
+          initialCatalogNo={supply.catalogNo}
+          isOpen={Boolean(selectedPhysicianModal)}
+          onClose={() => setSelectedPhysicianModal(null)}
+          onOpenProduct={handleSelectSearchResult}
+          onFilterAllItemsInInventory={onFilterByPhysician}
+        />
+      )}
 
       {canManageLocations && (
         <AssignLocationModal

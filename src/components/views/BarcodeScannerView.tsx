@@ -30,6 +30,7 @@ import {
   guessDepartment,
 } from '../../utils/inventoryLogic';
 import { QuickSearchBar } from '../common/QuickSearchBar';
+import { useSmartCamera } from '../../hooks/useSmartCamera';
 
 interface BarcodeScannerViewProps {
   onBarcodeDetected: (catalogNo: string) => void;
@@ -42,20 +43,13 @@ interface DetectedBarcode {
 }
 
 interface BarcodeDetectorInstance {
-  detect: (source: HTMLVideoElement) => Promise<DetectedBarcode[]>;
+  detect: (source: HTMLVideoElement | HTMLCanvasElement) => Promise<DetectedBarcode[]>;
 }
 
 declare global {
   interface Window {
     BarcodeDetector?: new (options?: { formats?: string[] }) => BarcodeDetectorInstance;
   }
-}
-
-interface ExtendedMediaTrackCapabilities extends MediaTrackCapabilities {
-  zoom?: { min: number; max: number; step: number };
-  torch?: boolean;
-  focusMode?: string[];
-  focusDistance?: { min: number; max: number; step: number };
 }
 
 async function lookupGtinInFdaGudid(gtin: string): Promise<{
@@ -118,25 +112,10 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
   const suppliesRef = useRef(supplies);
   suppliesRef.current = supplies;
 
-  const videoRef = useRef<HTMLVideoElement | null>(null);
-  const videoTrackRef = useRef<MediaStreamTrack | null>(null);
   const pauseProcessingRef = useRef(false);
 
-  const [cameraActive, setCameraActive] = useState(false);
-  const [cameraError, setCameraError] = useState<string | null>(null);
-  const [isInIframe, setIsInIframe] = useState(false);
   const [manualInput, setManualInput] = useState('');
   const [isResolvingGudid, setIsResolvingGudid] = useState(false);
-
-  const [zoomRange, setZoomRange] = useState<{ min: number; max: number; step: number } | null>(
-    null
-  );
-  const [zoomLevel, setZoomLevel] = useState<number>(1);
-  const [torchSupported, setTorchSupported] = useState(false);
-  const [torchOn, setTorchOn] = useState(false);
-  const [videoDevices, setVideoDevices] = useState<MediaDeviceInfo[]>([]);
-  const [selectedDeviceIndex, setSelectedDeviceIndex] = useState<number>(0);
-  const [focusPulse, setFocusPulse] = useState(false);
 
   const [unmappedScan, setUnmappedScan] = useState<{
     raw: string;
@@ -150,15 +129,44 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
   } | null>(null);
   const [linkSearchQuery, setLinkSearchQuery] = useState('');
   const [scanningStatus, setScanningStatus] = useState<string>(
-    'Initializing clinical camera...'
+    'Point camera at barcode — pinch or tap zoom anytime'
   );
-  const [scannerRestartKey, setScannerRestartKey] = useState(0);
 
   const [showManualAddForm, setShowManualAddForm] = useState(false);
   const [newCatNo, setNewCatNo] = useState('');
   const [newDesc, setNewDesc] = useState('');
   const [newMfg, setNewMfg] = useState('');
   const [newQty, setNewQty] = useState('0');
+
+  const {
+    videoRef,
+    cameraReady,
+    cameraError,
+    isInIframe,
+    rearLenses,
+    activeLens,
+    activeLensIndex,
+    zoom,
+    zoomMin,
+    zoomMax,
+    zoomPresets,
+    digitalZoomScale,
+    torchSupported,
+    torchOn,
+    focusIndicator,
+    lensSwitchNotice,
+    setZoom,
+    switchToNextLens,
+    toggleTorch,
+    triggerFocus,
+    restartCamera,
+    viewfinderGestureProps,
+  } = useSmartCamera({
+    storageKey: 'ep_portal_barcode_lens_v1',
+    initialZoom: 1.8,
+    idealWidth: 1920,
+    idealHeight: 1080,
+  });
 
   const linkableCandidates = useMemo(() => {
     if (linkSearchQuery.trim()) {
@@ -248,9 +256,10 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
 
       const resolved = resolveScannedSupply(suppliesRef.current, cleanRaw);
       if (resolved.supply) {
+        navigator.vibrate?.(45);
         setScanningStatus(
           resolved.extractedGtin
-            ? `UDI (01) ${resolved.extractedGtin} → ${resolved.supply.catalogNo}`
+            ? `Matched ${resolved.supply.catalogNo}`
             : `Matched: ${resolved.supply.catalogNo}`
         );
         onBarcodeDetected(resolved.supply.catalogNo);
@@ -259,7 +268,7 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
 
       if (resolved.extractedGtin) {
         setIsResolvingGudid(true);
-        setScanningStatus(`Resolving UDI ${resolved.extractedGtin} via FDA GUDID...`);
+        setScanningStatus(`Checking FDA database for ${resolved.extractedGtin}...`);
 
         const gudidInfo = await lookupGtinInFdaGudid(resolved.extractedGtin);
         setIsResolvingGudid(false);
@@ -274,10 +283,9 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
           for (const code of candidateCodes) {
             const matchByGudid = resolveScannedSupply(suppliesRef.current, code);
             if (matchByGudid.supply) {
+              navigator.vibrate?.(45);
               appendGtinToSupply(matchByGudid.supply.catalogNo, resolved.extractedGtin);
-              setScanningStatus(
-                `FDA UDI Auto-Matched: ${resolved.extractedGtin} → ${matchByGudid.supply.catalogNo}`
-              );
+              setScanningStatus(`Matched: ${matchByGudid.supply.catalogNo}`);
               onBarcodeDetected(matchByGudid.supply.catalogNo);
               return;
             }
@@ -286,10 +294,9 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
           if (gudidInfo.catalogNo) {
             const fuzzyHits = searchSupplies(suppliesRef.current, gudidInfo.catalogNo);
             if (fuzzyHits.length === 1) {
+              navigator.vibrate?.(45);
               appendGtinToSupply(fuzzyHits[0].catalogNo, resolved.extractedGtin);
-              setScanningStatus(
-                `FDA CAT# Auto-Matched: ${gudidInfo.catalogNo} → ${fuzzyHits[0].catalogNo}`
-              );
+              setScanningStatus(`Matched: ${fuzzyHits[0].catalogNo}`);
               onBarcodeDetected(fuzzyHits[0].catalogNo);
               return;
             }
@@ -313,8 +320,8 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
           });
           setScanningStatus(
             gudidInfo.catalogNo
-              ? `FDA GUDID Identified Catalog #: ${gudidInfo.catalogNo} (Not in Inventory)`
-              : `Parsed (01) GTIN: ${resolved.extractedGtin}`
+              ? `Found Catalog #: ${gudidInfo.catalogNo} (Not in Inventory)`
+              : `Decoded Barcode: ${resolved.extractedGtin}`
           );
           return;
         }
@@ -332,12 +339,104 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
       });
       setScanningStatus(
         resolved.extractedGtin
-          ? `Parsed (01) GTIN: ${resolved.extractedGtin}`
+          ? `Decoded GTIN: ${resolved.extractedGtin}`
           : `Read Barcode: ${resolved.normalizedCode}`
       );
     },
     [onBarcodeDetected, appendGtinToSupply, logFailedScan]
   );
+
+  // Attach native BarcodeDetector (or ZXing fallback) whenever the live camera stream is ready or switches lenses
+  useEffect(() => {
+    if (!cameraReady || cameraError || !videoRef.current) return;
+
+    let isCancelled = false;
+    let detectorInterval: number | null = null;
+    let zxingControls: { stop: () => void } | null = null;
+    const videoEl = videoRef.current;
+
+    const startDecoder = async () => {
+      let usingNativeDetector = false;
+
+      if ('BarcodeDetector' in window && window.BarcodeDetector) {
+        try {
+          const detector = new window.BarcodeDetector({
+            formats: [
+              'code_128',
+              'code_39',
+              'ean_13',
+              'ean_8',
+              'upc_a',
+              'upc_e',
+              'data_matrix',
+              'qr_code',
+            ],
+          });
+
+          usingNativeDetector = true;
+          detectorInterval = window.setInterval(async () => {
+            if (
+              pauseProcessingRef.current ||
+              isCancelled ||
+              !videoRef.current ||
+              videoRef.current.readyState < 2
+            ) {
+              return;
+            }
+            try {
+              const barcodes = await detector.detect(videoRef.current);
+              if (barcodes.length > 0 && barcodes[0].rawValue) {
+                void processScannedCode(barcodes[0].rawValue);
+              }
+            } catch {
+              // Ignore single-frame decode errors
+            }
+          }, 140);
+        } catch {
+          usingNativeDetector = false;
+        }
+      }
+
+      if (!usingNativeDetector && !isCancelled) {
+        try {
+          const hints = new Map();
+          hints.set(DecodeHintType.POSSIBLE_FORMATS, [
+            BarcodeFormat.CODE_128,
+            BarcodeFormat.DATA_MATRIX,
+            BarcodeFormat.CODE_39,
+            BarcodeFormat.EAN_13,
+            BarcodeFormat.UPC_A,
+            BarcodeFormat.QR_CODE,
+          ]);
+          hints.set(DecodeHintType.TRY_HARDER, true);
+
+          const codeReader = new BrowserMultiFormatReader(hints);
+          zxingControls = await codeReader.decodeFromVideoElement(videoEl, (result) => {
+            if (pauseProcessingRef.current || isCancelled) return;
+            if (result && result.getText()) {
+              void processScannedCode(result.getText());
+            }
+          });
+        } catch {
+          // Ignore decoder startup errors while stream transitions
+        }
+      }
+    };
+
+    void startDecoder();
+
+    return () => {
+      isCancelled = true;
+      if (detectorInterval) window.clearInterval(detectorInterval);
+      if (zxingControls) {
+        try {
+          zxingControls.stop();
+        } catch {
+          // ignore
+        }
+      }
+    };
+  }, [cameraReady, cameraError, activeLens?.deviceId, processScannedCode, videoRef]);
 
   const handleSaveManualGudidItem = (e: React.FormEvent) => {
     e.preventDefault();
@@ -366,262 +465,6 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
     onBarcodeDetected(cleanCat);
   };
 
-  const applyCameraZoom = async (targetZoom: number) => {
-    const track = videoTrackRef.current;
-    if (!track || !zoomRange) return;
-    const clamped = Math.min(zoomRange.max, Math.max(zoomRange.min, targetZoom));
-    setZoomLevel(clamped);
-    try {
-      await track.applyConstraints({
-        advanced: [{ zoom: clamped } as unknown as MediaTrackConstraintSet],
-      });
-    } catch (e) {
-      console.warn('Zoom constraint failed:', e);
-    }
-  };
-
-  const toggleTorch = async () => {
-    const track = videoTrackRef.current;
-    if (!track || !torchSupported) return;
-    const nextState = !torchOn;
-    try {
-      await track.applyConstraints({
-        advanced: [{ torch: nextState } as unknown as MediaTrackConstraintSet],
-      });
-      setTorchOn(nextState);
-    } catch (e) {
-      console.warn('Torch toggle failed:', e);
-    }
-  };
-
-  const triggerRefocus = async () => {
-    const track = videoTrackRef.current;
-    if (!track) return;
-    setFocusPulse(true);
-    setTimeout(() => setFocusPulse(false), 600);
-
-    try {
-      const caps = (track.getCapabilities?.() || {}) as ExtendedMediaTrackCapabilities;
-      if (caps.focusMode && caps.focusMode.includes('single-shot')) {
-        await track.applyConstraints({
-          advanced: [{ focusMode: 'single-shot' } as unknown as MediaTrackConstraintSet],
-        });
-      }
-      if (caps.focusMode && caps.focusMode.includes('continuous')) {
-        setTimeout(async () => {
-          try {
-            await track.applyConstraints({
-              advanced: [{ focusMode: 'continuous' } as unknown as MediaTrackConstraintSet],
-            });
-          } catch {
-            // ignore
-          }
-        }, 250);
-      }
-    } catch {
-      // ignore
-    }
-  };
-
-  useEffect(() => {
-    try {
-      setIsInIframe(window.self !== window.top);
-    } catch {
-      setIsInIframe(true);
-    }
-
-    pauseProcessingRef.current = false;
-    let stream: MediaStream | null = null;
-    let detectorInterval: number | null = null;
-    let zxingControls: { stop: () => void } | null = null;
-    let isCancelled = false;
-
-    const startCameraAndDecoders = async () => {
-      try {
-        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-          setCameraError(
-            'Camera API unavailable. Ensure you are using HTTPS or open the app in a full browser tab.'
-          );
-          return;
-        }
-
-        let targetDeviceId: string | undefined;
-        try {
-          const allDevices = await navigator.mediaDevices.enumerateDevices();
-          const rearCams = allDevices.filter(
-            (d) =>
-              d.kind === 'videoinput' &&
-              !/front|user|facetime/i.test(d.label)
-          );
-          const camsToUse =
-            rearCams.length > 0
-              ? rearCams
-              : allDevices.filter((d) => d.kind === 'videoinput');
-          setVideoDevices(camsToUse);
-          if (camsToUse.length > 0) {
-            const idx = selectedDeviceIndex % camsToUse.length;
-            targetDeviceId = camsToUse[idx]?.deviceId || undefined;
-          }
-        } catch {
-          // Ignore enumeration error before permission grant
-        }
-
-        stream = await navigator.mediaDevices.getUserMedia({
-          video: {
-            ...(targetDeviceId
-              ? { deviceId: { exact: targetDeviceId } }
-              : { facingMode: { ideal: 'environment' } }),
-            width: { ideal: 1920 },
-            height: { ideal: 1080 },
-          },
-          audio: false,
-        });
-
-        if (isCancelled) {
-          stream.getTracks().forEach((t) => t.stop());
-          return;
-        }
-
-        const videoTrack = stream.getVideoTracks()[0];
-        videoTrackRef.current = videoTrack || null;
-
-        if (videoTrack && typeof videoTrack.getCapabilities === 'function') {
-          const caps = videoTrack.getCapabilities() as ExtendedMediaTrackCapabilities;
-          const advancedConstraints: Record<string, unknown>[] = [];
-
-          if (caps.focusMode && caps.focusMode.includes('continuous')) {
-            advancedConstraints.push({ focusMode: 'continuous' });
-          }
-
-          if (caps.zoom && typeof caps.zoom.min === 'number' && typeof caps.zoom.max === 'number') {
-            setZoomRange({
-              min: caps.zoom.min,
-              max: Math.min(caps.zoom.max, 5),
-              step: caps.zoom.step || 0.1,
-            });
-            const idealStartZoom = Math.min(
-              Math.max(1.8, caps.zoom.min),
-              Math.min(caps.zoom.max, 2.0)
-            );
-            setZoomLevel(Number(idealStartZoom.toFixed(1)));
-            advancedConstraints.push({ zoom: idealStartZoom });
-          } else {
-            setZoomRange(null);
-          }
-
-          setTorchSupported(Boolean(caps.torch));
-          setTorchOn(false);
-
-          if (advancedConstraints.length > 0) {
-            try {
-              await videoTrack.applyConstraints({
-                advanced: advancedConstraints as unknown as MediaTrackConstraintSet[],
-              });
-            } catch (e) {
-              console.warn('Could not apply initial advanced track constraints:', e);
-            }
-          }
-        }
-
-        const videoEl = videoRef.current;
-        if (!videoEl) return;
-
-        videoEl.srcObject = stream;
-        await videoEl.play();
-
-        setCameraActive(true);
-        setCameraError(null);
-        setScanningStatus('Hold 7–10 inches away — tap video to refocus');
-
-        let usingNativeDetector = false;
-
-        if ('BarcodeDetector' in window && window.BarcodeDetector) {
-          try {
-            const detector = new window.BarcodeDetector({
-              formats: [
-                'code_128',
-                'code_39',
-                'ean_13',
-                'ean_8',
-                'upc_a',
-                'upc_e',
-                'data_matrix',
-                'qr_code',
-              ],
-            });
-
-            usingNativeDetector = true;
-            detectorInterval = window.setInterval(async () => {
-              if (
-                pauseProcessingRef.current ||
-                isCancelled ||
-                !videoRef.current ||
-                videoRef.current.readyState < 2
-              ) {
-                return;
-              }
-              try {
-                const barcodes = await detector.detect(videoRef.current);
-                if (barcodes.length > 0 && barcodes[0].rawValue) {
-                  void processScannedCode(barcodes[0].rawValue);
-                }
-              } catch {
-                // Ignore single-frame decode errors
-              }
-            }, 150);
-          } catch {
-            usingNativeDetector = false;
-          }
-        }
-
-        if (!usingNativeDetector) {
-          const hints = new Map();
-          hints.set(DecodeHintType.POSSIBLE_FORMATS, [
-            BarcodeFormat.CODE_128,
-            BarcodeFormat.DATA_MATRIX,
-            BarcodeFormat.CODE_39,
-            BarcodeFormat.EAN_13,
-            BarcodeFormat.UPC_A,
-            BarcodeFormat.QR_CODE,
-          ]);
-          hints.set(DecodeHintType.TRY_HARDER, true);
-
-          const codeReader = new BrowserMultiFormatReader(hints);
-          zxingControls = await codeReader.decodeFromVideoElement(videoEl, (result) => {
-            if (pauseProcessingRef.current || isCancelled) return;
-            if (result && result.getText()) {
-              void processScannedCode(result.getText());
-            }
-          });
-        }
-      } catch (err: unknown) {
-        console.warn('Camera stream error:', err);
-        setCameraActive(false);
-        setCameraError(
-          'Camera access was blocked or unavailable in this preview frame. Tap "Open Tab" above or grant camera permission.'
-        );
-      }
-    };
-
-    startCameraAndDecoders();
-
-    return () => {
-      isCancelled = true;
-      videoTrackRef.current = null;
-      if (detectorInterval) window.clearInterval(detectorInterval);
-      if (zxingControls) {
-        try {
-          zxingControls.stop();
-        } catch {
-          // ignore
-        }
-      }
-      if (stream) {
-        stream.getTracks().forEach((track) => track.stop());
-      }
-    };
-  }, [processScannedCode, scannerRestartKey, selectedDeviceIndex]);
-
   const handleManualSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!manualInput.trim()) return;
@@ -635,7 +478,7 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
     setShowManualAddForm(false);
     setLinkSearchQuery('');
     pauseProcessingRef.current = false;
-    setScanningStatus('Hold 7–10 inches away — tap video to refocus');
+    setScanningStatus('Point camera at barcode — pinch or tap zoom anytime');
   };
 
   const handleLinkGtinToSupply = (catalogNo: string) => {
@@ -646,7 +489,7 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
   };
 
   return (
-    <div className="max-w-2xl mx-auto px-4 pt-3 pb-6 space-y-4">
+    <div className="max-w-2xl mx-auto px-4 pt-3 pb-8 space-y-4">
       <QuickSearchBar
         onSelectProduct={onBarcodeDetected}
         onOpenLabelScanner={onOpenLabelScanner}
@@ -654,14 +497,14 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
       />
 
       {/* View Header */}
-      <div className="flex items-center justify-between">
+      <div className="flex items-center justify-between gap-2">
         <div>
-          <h1 className="text-lg font-bold text-gray-900 flex items-center gap-2">
+          <h1 className="text-lg font-extrabold text-gray-900 flex items-center gap-2">
             <Barcode className="w-5 h-5 text-[#0078D4]" />
-            Scan UDI / Barcode
+            Scan Barcode
           </h1>
-          <p className="text-xs text-gray-500">
-            Strict 14-digit &amp; 12-digit core GTIN matching + automatic FDA GUDID resolution
+          <p className="text-xs text-gray-600">
+            Zoom in or pinch to focus — lenses switch automatically on every phone
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -670,27 +513,29 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
             onClick={() => {
               setUnmappedScan(null);
               setShowManualAddForm(false);
-              setScannerRestartKey((k) => k + 1);
+              pauseProcessingRef.current = false;
+              restartCamera();
             }}
-            className="text-xs font-semibold px-2.5 py-1.5 rounded-lg bg-blue-50 text-[#0078D4] hover:bg-blue-100 flex items-center gap-1"
+            className="min-h-[44px] px-3 rounded-xl bg-blue-50 text-[#0078D4] hover:bg-blue-100 text-xs font-bold flex items-center gap-1.5"
             title="Restart camera stream"
           >
-            <RefreshCw className="w-3.5 h-3.5" />
+            <RefreshCw className="w-4 h-4" />
             <span>Reset</span>
           </button>
           <button
+            type="button"
             onClick={onCancel}
-            className="text-xs font-semibold px-3 py-1.5 rounded-lg bg-gray-100 text-gray-700 hover:bg-gray-200"
+            className="min-h-[44px] px-3.5 rounded-xl bg-gray-100 text-gray-800 hover:bg-gray-200 text-xs font-bold"
           >
-            Cancel
+            Close
           </button>
         </div>
       </div>
 
       {isResolvingGudid && (
-        <div className="p-4 rounded-2xl bg-blue-50 border border-blue-200 flex items-center gap-3 text-xs text-[#0078D4] font-bold animate-pulse">
-          <Loader2 className="w-4 h-4 animate-spin shrink-0" />
-          <span>Querying FDA GUDID database to match sterile pouch GTIN to Catalog No...</span>
+        <div className="p-4 rounded-2xl bg-blue-50 border border-blue-200 flex items-center gap-3 text-sm text-[#0078D4] font-bold animate-pulse">
+          <Loader2 className="w-5 h-5 animate-spin shrink-0" />
+          <span>Looking up package barcode in FDA device database…</span>
         </div>
       )}
 
@@ -704,11 +549,11 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
                   <p className="font-extrabold text-sm">
                     {unmappedScan.gudidCatalogNo
                       ? 'Found in FDA GUDID — Not Yet in Inventory'
-                      : 'Individual Pouch UDI Decoded — Link to Catalog Item'}
+                      : 'Barcode Decoded — Link to Catalog Item'}
                   </p>
                   {unmappedScan.gudidCatalogNo && (
                     <p className="text-xs font-bold text-[#0078D4] mt-0.5">
-                      FDA GUDID Catalog #: {unmappedScan.gudidCatalogNo}{' '}
+                      FDA Catalog #: {unmappedScan.gudidCatalogNo}{' '}
                       {unmappedScan.gudidBrand ? `(${unmappedScan.gudidBrand})` : ''}
                     </p>
                   )}
@@ -718,16 +563,16 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
                   <button
                     type="button"
                     onClick={() => openManualAddWithScan(unmappedScan)}
-                    className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-xl flex items-center gap-1.5 shadow-xs shrink-0"
+                    className="min-h-[44px] px-3.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-xl flex items-center gap-1.5 shadow-xs shrink-0"
                   >
-                    <PlusCircle className="w-3.5 h-3.5" />
+                    <PlusCircle className="w-4 h-4" />
                     <span>Add to Inventory</span>
                   </button>
                 )}
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-1">
-                <div className="p-2 bg-white rounded-xl border border-amber-200">
+                <div className="p-2.5 bg-white rounded-xl border border-amber-200">
                   <span className="text-[10px] font-bold uppercase text-gray-400 block">
                     (01) GTIN / Product ID
                   </span>
@@ -737,9 +582,9 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
                 </div>
 
                 {unmappedScan.expirationDate && (
-                  <div className="p-2 bg-white rounded-xl border border-amber-200">
+                  <div className="p-2.5 bg-white rounded-xl border border-amber-200">
                     <span className="text-[10px] font-bold uppercase text-gray-400 flex items-center gap-1">
-                      <Calendar className="w-3 h-3 text-emerald-600" /> (17) Use By Exp
+                      <Calendar className="w-3 h-3 text-emerald-600" /> Use By Exp
                     </span>
                     <span className="font-mono font-bold text-gray-900 text-xs">
                       {unmappedScan.expirationDate}
@@ -748,9 +593,9 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
                 )}
 
                 {unmappedScan.lotNumber && (
-                  <div className="p-2 bg-white rounded-xl border border-amber-200">
+                  <div className="p-2.5 bg-white rounded-xl border border-amber-200">
                     <span className="text-[10px] font-bold uppercase text-gray-400 flex items-center gap-1">
-                      <Hash className="w-3 h-3 text-indigo-600" /> (10) Lot Number
+                      <Hash className="w-3 h-3 text-indigo-600" /> Lot Number
                     </span>
                     <span className="font-mono font-bold text-gray-900 text-xs">
                       {unmappedScan.lotNumber}
@@ -778,7 +623,7 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
                         required
                         value={newCatNo}
                         onChange={(e) => setNewCatNo(e.target.value)}
-                        className="w-full px-2.5 py-1.5 bg-gray-50 border border-gray-200 rounded-lg font-mono font-bold text-xs"
+                        className="w-full px-2.5 py-2 bg-gray-50 border border-gray-200 rounded-lg font-mono font-bold text-xs"
                       />
                     </div>
                     <div>
@@ -789,7 +634,7 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
                         type="text"
                         value={newMfg}
                         onChange={(e) => setNewMfg(e.target.value)}
-                        className="w-full px-2.5 py-1.5 bg-gray-50 border border-gray-200 rounded-lg text-xs"
+                        className="w-full px-2.5 py-2 bg-gray-50 border border-gray-200 rounded-lg text-xs"
                       />
                     </div>
                     <div className="sm:col-span-2">
@@ -801,7 +646,7 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
                         required
                         value={newDesc}
                         onChange={(e) => setNewDesc(e.target.value)}
-                        className="w-full px-2.5 py-1.5 bg-gray-50 border border-gray-200 rounded-lg text-xs"
+                        className="w-full px-2.5 py-2 bg-gray-50 border border-gray-200 rounded-lg text-xs"
                       />
                     </div>
                     <div>
@@ -813,7 +658,7 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
                         min={0}
                         value={newQty}
                         onChange={(e) => setNewQty(e.target.value)}
-                        className="w-full px-2.5 py-1.5 bg-gray-50 border border-gray-200 rounded-lg text-xs font-bold"
+                        className="w-full px-2.5 py-2 bg-gray-50 border border-gray-200 rounded-lg text-xs font-bold"
                       />
                     </div>
                   </div>
@@ -821,13 +666,13 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
                     <button
                       type="button"
                       onClick={() => setShowManualAddForm(false)}
-                      className="px-3 py-1.5 rounded-lg bg-gray-100 text-gray-700 font-bold"
+                      className="min-h-[44px] px-3.5 rounded-xl bg-gray-100 text-gray-700 font-bold"
                     >
                       Cancel
                     </button>
                     <button
                       type="submit"
-                      className="px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold"
+                      className="min-h-[44px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold"
                     >
                       Save &amp; Open Item
                     </button>
@@ -854,13 +699,13 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
                 </div>
 
                 <div className="relative">
-                  <Search className="w-4 h-4 text-gray-400 absolute left-3 top-2.5 pointer-events-none" />
+                  <Search className="w-4 h-4 text-gray-400 absolute left-3 top-3 pointer-events-none" />
                   <input
                     type="text"
                     value={linkSearchQuery}
                     onChange={(e) => setLinkSearchQuery(e.target.value)}
                     placeholder="Filter by catalog # (e.g. PLS-1009, 9Fr, Prelude)..."
-                    className="w-full pl-9 pr-3 py-2 bg-white border border-amber-300 rounded-xl text-xs font-medium text-gray-900 focus:outline-none focus:ring-2 focus:ring-[#0078D4]"
+                    className="w-full pl-9 pr-3 py-2.5 bg-white border border-amber-300 rounded-xl text-sm font-medium text-gray-900 focus:outline-none focus:ring-2 focus:ring-[#0078D4]"
                   />
                 </div>
 
@@ -871,7 +716,7 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
                         key={`${item.catalogNo}-${idx}`}
                         type="button"
                         onClick={() => handleLinkGtinToSupply(item.catalogNo)}
-                        className="w-full text-left px-3 py-2.5 hover:bg-blue-50 transition flex items-center justify-between gap-2"
+                        className="w-full min-h-[52px] text-left px-3 py-2.5 hover:bg-blue-50 transition flex items-center justify-between gap-2"
                       >
                         <div className="min-w-0">
                           <div className="flex items-center gap-2">
@@ -886,7 +731,7 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
                             {item.description}
                           </p>
                         </div>
-                        <span className="shrink-0 px-2.5 py-1 bg-[#0078D4] text-white font-bold text-[11px] rounded-lg">
+                        <span className="shrink-0 px-3 py-1.5 bg-[#0078D4] text-white font-bold text-xs rounded-lg">
                           Link &amp; Open
                         </span>
                       </button>
@@ -901,9 +746,9 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
             <button
               type="button"
               onClick={handleResumeScanning}
-              className="px-3.5 py-2 bg-[#0078D4] hover:bg-[#106EBE] text-white font-bold rounded-xl flex items-center gap-1.5 shadow-xs"
+              className="min-h-[44px] px-4 bg-[#0078D4] hover:bg-[#106EBE] text-white font-bold rounded-xl flex items-center gap-1.5 shadow-xs"
             >
-              <RefreshCw className="w-3.5 h-3.5" />
+              <RefreshCw className="w-4 h-4" />
               <span>Scan Again</span>
             </button>
             <button
@@ -911,7 +756,7 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
               onClick={() => {
                 navigator.clipboard?.writeText(unmappedScan.gtin || unmappedScan.normalized);
               }}
-              className="px-3.5 py-2 bg-white border border-amber-300 text-amber-900 font-bold rounded-xl hover:bg-amber-100"
+              className="min-h-[44px] px-3.5 bg-white border border-amber-300 text-amber-900 font-bold rounded-xl hover:bg-amber-100"
             >
               Copy GTIN ({unmappedScan.gtin || unmappedScan.normalized})
             </button>
@@ -919,6 +764,210 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
         </div>
       )}
 
+      {/* Camera Viewfinder Area (Larger Portrait Window + Pinch-to-Zoom + Tap-to-Focus) */}
+      <div
+        {...viewfinderGestureProps}
+        className="relative bg-slate-950 rounded-3xl overflow-hidden aspect-[3/4] sm:aspect-[4/3] min-h-[380px] sm:min-h-[420px] flex flex-col items-center justify-center border-4 border-slate-900 shadow-2xl cursor-pointer select-none touch-none"
+        title="Tap to focus, or pinch to zoom & switch lens"
+      >
+        <video
+          ref={videoRef}
+          playsInline
+          muted
+          autoPlay
+          style={
+            digitalZoomScale > 1.01
+              ? { transform: `scale(${digitalZoomScale})`, transformOrigin: 'center center' }
+              : undefined
+          }
+          className={`w-full h-full object-cover transition-opacity duration-200 ${
+            cameraReady && !cameraError ? 'opacity-100' : 'opacity-0'
+          }`}
+        />
+
+        {(!cameraReady || cameraError) && (
+          <div className="absolute inset-0 flex flex-col items-center justify-center p-6 text-center text-slate-300 space-y-3 bg-slate-950">
+            <div className="w-16 h-16 rounded-2xl bg-white/10 flex items-center justify-center mx-auto text-[#00A3E0]">
+              <Camera className="w-8 h-8" />
+            </div>
+            <div>
+              <p className="text-sm font-bold text-white">Barcode &amp; UDI Camera</p>
+              <p className="text-xs text-slate-300 mt-1 max-w-xs mx-auto">
+                {cameraError || 'Starting rear camera…'}
+              </p>
+            </div>
+          </div>
+        )}
+
+        {/* Tap-to-Focus Ring */}
+        {focusIndicator && (
+          <div
+            key={focusIndicator.id}
+            style={{ left: `${focusIndicator.xPct}%`, top: `${focusIndicator.yPct}%` }}
+            className="absolute -translate-x-1/2 -translate-y-1/2 w-16 h-16 rounded-2xl border-2 border-emerald-400 shadow-[0_0_20px_rgba(52,211,153,0.75)] pointer-events-none animate-ping"
+          />
+        )}
+
+        {/* Top Floating Controls Bar (Accessible 44px+ hitboxes) */}
+        {cameraReady && !cameraError && (
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="absolute top-3 left-3 right-3 flex items-center justify-between gap-2 z-20"
+          >
+            <button
+              type="button"
+              onClick={() => triggerFocus(50, 50)}
+              className="min-h-[44px] px-3 rounded-xl bg-slate-950/75 hover:bg-slate-950/90 text-white text-xs font-bold backdrop-blur-md flex items-center gap-1.5 border border-white/20"
+            >
+              <Focus className="w-4 h-4 text-cyan-400" />
+              <span>Focus</span>
+            </button>
+
+            <div className="flex items-center gap-2">
+              {rearLenses.length > 1 && (
+                <button
+                  type="button"
+                  onClick={switchToNextLens}
+                  className="min-h-[44px] px-3 rounded-xl bg-slate-950/75 hover:bg-slate-950/90 text-white text-xs font-bold backdrop-blur-md flex items-center gap-1.5 border border-white/20"
+                  title="Switch to another rear camera lens"
+                >
+                  <SwitchCamera className="w-4 h-4 text-cyan-400" />
+                  <span>
+                    Lens {activeLensIndex + 1}/{rearLenses.length}
+                  </span>
+                </button>
+              )}
+
+              {torchSupported && (
+                <button
+                  type="button"
+                  onClick={toggleTorch}
+                  className={`min-h-[44px] px-3 rounded-xl text-xs font-bold backdrop-blur-md flex items-center gap-1.5 border transition ${
+                    torchOn
+                      ? 'bg-amber-400 text-slate-950 border-amber-200 shadow-md'
+                      : 'bg-slate-950/75 text-white border-white/20 hover:bg-slate-950/90'
+                  }`}
+                >
+                  <Flashlight className="w-4 h-4" />
+                  <span>{torchOn ? 'Light On' : 'Light'}</span>
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Auto-Lens Switch Confirmation Toast */}
+        {lensSwitchNotice && (
+          <div className="absolute top-16 left-1/2 -translate-x-1/2 z-20 px-3.5 py-1.5 rounded-full bg-indigo-600/95 text-white text-xs font-bold shadow-lg backdrop-blur-md pointer-events-none">
+            {lensSwitchNotice}
+          </div>
+        )}
+
+        {/* Aiming Reticle */}
+        <div className="absolute inset-0 pointer-events-none flex flex-col items-center justify-center p-4">
+          <div
+            className={`w-11/12 max-w-md h-36 border-2 rounded-2xl relative transition-all duration-200 ${
+              focusIndicator
+                ? 'border-emerald-400 scale-[0.98] shadow-[0_0_28px_rgba(52,211,153,0.6)]'
+                : 'border-[#00A3E0] shadow-[0_0_20px_rgba(0,163,224,0.3)]'
+            }`}
+          >
+            <div className="absolute -top-1 -left-1 w-6 h-6 border-t-4 border-l-4 border-white rounded-tl-lg" />
+            <div className="absolute -top-1 -right-1 w-6 h-6 border-t-4 border-r-4 border-white rounded-tr-lg" />
+            <div className="absolute -bottom-1 -left-1 w-6 h-6 border-b-4 border-l-4 border-white rounded-bl-lg" />
+            <div className="absolute -bottom-1 -right-1 w-6 h-6 border-b-4 border-r-4 border-white rounded-br-lg" />
+            <div className="w-full h-0.5 bg-red-500 shadow-[0_0_8px_#ef4444] absolute top-1/2 -translate-y-1/2 animate-pulse" />
+          </div>
+          <div className="mt-3 bg-slate-950/80 backdrop-blur-md px-4 py-1.5 rounded-full text-white text-xs font-bold flex items-center gap-2 border border-white/10">
+            {cameraReady ? (
+              <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+            ) : (
+              <Sparkles className="w-4 h-4 text-cyan-400 shrink-0" />
+            )}
+            <span>{scanningStatus}</span>
+          </div>
+        </div>
+      </div>
+
+      {/* Universal Smart Zoom & Auto-Lens Bar (Works on ALL phones — iPhone, Galaxy S/Fold/Flip, Pixel) */}
+      {cameraReady && (
+        <div className="bg-white rounded-2xl p-4 border border-gray-200 shadow-xs space-y-3">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <span className="text-xs font-extrabold text-gray-800 flex items-center gap-1.5">
+              <ZoomIn className="w-4 h-4 text-[#0078D4]" />
+              <span>Zoom &amp; Auto-Lens ({zoom.toFixed(1)}x)</span>
+            </span>
+            <span className="text-[11px] font-semibold text-gray-500">
+              {activeLens ? activeLens.shortLabel : 'Auto Camera'}
+            </span>
+          </div>
+
+          <div className="grid grid-cols-4 gap-2">
+            {zoomPresets.map((preset) => {
+              const isSelected = Math.abs(zoom - preset) < 0.22;
+              return (
+                <button
+                  key={preset}
+                  type="button"
+                  onClick={() => setZoom(preset, true)}
+                  className={`min-h-[44px] rounded-xl text-sm font-extrabold transition border ${
+                    isSelected
+                      ? 'bg-[#0078D4] text-white border-[#0078D4] shadow-sm'
+                      : 'bg-slate-50 text-gray-800 border-gray-200 hover:bg-blue-50'
+                  }`}
+                >
+                  {preset < 1 ? '0.6x' : `${preset}x`}
+                </button>
+              );
+            })}
+          </div>
+
+          <input
+            type="range"
+            aria-label="Camera zoom"
+            min={zoomMin}
+            max={zoomMax}
+            step={0.1}
+            value={zoom}
+            onChange={(e) => setZoom(parseFloat(e.target.value), false)}
+            className="w-full accent-[#0078D4] h-2 bg-gray-200 rounded-lg cursor-pointer"
+          />
+
+          <p className="text-xs text-gray-600">
+            Hold phone <strong>6–10 inches away</strong> and tap <strong>2x</strong> (or pinch the
+            screen) — your phone automatically picks the sharpest lens.
+          </p>
+        </div>
+      )}
+
+      {/* Manual / Hardware Bluetooth Scanner Entry */}
+      <div className="bg-white rounded-2xl p-4 border border-gray-200/80 shadow-xs space-y-3">
+        <h2 className="text-xs font-bold uppercase text-gray-500 tracking-wider">
+          Handheld Scanner / Type Catalog #
+        </h2>
+        <form onSubmit={handleManualSubmit} className="flex gap-2">
+          <div className="relative flex-1">
+            <Barcode className="w-4 h-4 text-gray-400 absolute left-3 top-3.5" />
+            <input
+              type="text"
+              value={manualInput}
+              onChange={(e) => setManualInput(e.target.value)}
+              placeholder="e.g. 00884450468012 or PLS-1009"
+              className="w-full min-h-[46px] pl-9 pr-3 bg-gray-50 border border-gray-200 rounded-xl text-sm font-mono text-gray-900 placeholder-gray-400 focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#0078D4]"
+            />
+          </div>
+          <button
+            type="submit"
+            disabled={!manualInput.trim()}
+            className="min-h-[46px] px-4 bg-[#0078D4] hover:bg-[#106EBE] disabled:opacity-50 text-white rounded-xl text-sm font-bold shadow-xs transition flex items-center gap-1.5"
+          >
+            <span>Find</span>
+            <ArrowRight className="w-4 h-4" />
+          </button>
+        </form>
+      </div>
+
+      {/* Embedded Preview Helper relocated to the bottom out of the way */}
       {(isInIframe || cameraError) && (
         <div className="p-3.5 rounded-2xl bg-blue-50 border border-blue-200 flex items-center justify-between gap-3 text-xs">
           <p className="text-blue-900 font-medium">
@@ -929,184 +978,13 @@ export const BarcodeScannerView: React.FC<BarcodeScannerViewProps> = ({
             href={window.location.href}
             target="_blank"
             rel="noopener noreferrer"
-            className="shrink-0 px-3 py-1.5 bg-[#0078D4] hover:bg-[#106EBE] text-white font-bold rounded-xl flex items-center gap-1 shadow-xs"
+            className="shrink-0 min-h-[44px] px-3.5 bg-[#0078D4] hover:bg-[#106EBE] text-white font-bold rounded-xl flex items-center gap-1 shadow-xs"
           >
             <span>Open Tab</span>
             <ExternalLink className="w-3.5 h-3.5" />
           </a>
         </div>
       )}
-
-      {/* Camera Viewfinder Area */}
-      <div
-        onClick={triggerRefocus}
-        className="relative bg-slate-950 rounded-3xl overflow-hidden aspect-video flex flex-col items-center justify-center border-4 border-slate-900 shadow-2xl cursor-pointer select-none"
-        title="Tap screen to refocus camera"
-      >
-        <video
-          ref={videoRef}
-          playsInline
-          muted
-          autoPlay
-          className={`w-full h-full object-cover transition-opacity duration-200 ${
-            cameraActive && !cameraError ? 'opacity-100' : 'opacity-0'
-          }`}
-        />
-
-        {(!cameraActive || cameraError) && (
-          <div className="absolute inset-0 flex flex-col items-center justify-center p-6 text-center text-slate-300 space-y-3 bg-slate-950">
-            <div className="w-16 h-16 rounded-2xl bg-white/10 flex items-center justify-center mx-auto text-[#00A3E0]">
-              <Camera className="w-8 h-8" />
-            </div>
-            <div>
-              <p className="text-sm font-semibold text-white">Clinical UDI / Barcode Scanner</p>
-              <p className="text-xs text-slate-400 mt-1 max-w-xs mx-auto">
-                {cameraError || 'Initializing camera stream...'}
-              </p>
-            </div>
-          </div>
-        )}
-
-        {cameraActive && !cameraError && (
-          <div
-            onClick={(e) => e.stopPropagation()}
-            className="absolute top-3 left-3 right-3 flex items-center justify-between gap-2 z-20"
-          >
-            <button
-              type="button"
-              onClick={triggerRefocus}
-              className="px-2.5 py-1.5 rounded-xl bg-black/60 hover:bg-black/80 text-white text-[11px] font-semibold backdrop-blur-xs flex items-center gap-1 border border-white/15"
-            >
-              <Focus className="w-3.5 h-3.5 text-cyan-400" />
-              <span>Tap to Focus</span>
-            </button>
-
-            <div className="flex items-center gap-1.5">
-              {videoDevices.length > 1 && (
-                <button
-                  type="button"
-                  onClick={() => setSelectedDeviceIndex((i) => (i + 1) % videoDevices.length)}
-                  className="px-2.5 py-1.5 rounded-xl bg-black/60 hover:bg-black/80 text-white text-[11px] font-semibold backdrop-blur-xs flex items-center gap-1 border border-white/15"
-                  title="Switch rear camera lens"
-                >
-                  <SwitchCamera className="w-3.5 h-3.5 text-cyan-400" />
-                  <span>
-                    Lens {selectedDeviceIndex + 1}/{videoDevices.length}
-                  </span>
-                </button>
-              )}
-
-              {torchSupported && (
-                <button
-                  type="button"
-                  onClick={toggleTorch}
-                  className={`px-2.5 py-1.5 rounded-xl text-[11px] font-bold backdrop-blur-xs flex items-center gap-1 border transition ${
-                    torchOn
-                      ? 'bg-amber-500 text-slate-950 border-amber-300 shadow-md'
-                      : 'bg-black/60 text-white border-white/15 hover:bg-black/80'
-                  }`}
-                >
-                  <Flashlight className="w-3.5 h-3.5" />
-                  <span>{torchOn ? 'Light On' : 'Light'}</span>
-                </button>
-              )}
-            </div>
-          </div>
-        )}
-
-        <div className="absolute inset-0 pointer-events-none flex flex-col items-center justify-center p-4">
-          <div
-            className={`w-11/12 max-w-md h-28 border-2 rounded-2xl relative transition-all duration-200 ${
-              focusPulse
-                ? 'border-emerald-400 scale-[0.98] shadow-[0_0_28px_rgba(52,211,153,0.6)]'
-                : 'border-[#00A3E0] shadow-[0_0_20px_rgba(0,163,224,0.3)]'
-            }`}
-          >
-            <div className="absolute -top-1 -left-1 w-5 h-5 border-t-4 border-l-4 border-white rounded-tl" />
-            <div className="absolute -top-1 -right-1 w-5 h-5 border-t-4 border-r-4 border-white rounded-tr" />
-            <div className="absolute -bottom-1 -left-1 w-5 h-5 border-b-4 border-l-4 border-white rounded-bl" />
-            <div className="absolute -bottom-1 -right-1 w-5 h-5 border-b-4 border-r-4 border-white rounded-br" />
-            <div className="w-full h-0.5 bg-red-500 shadow-[0_0_8px_#ef4444] absolute top-1/2 -translate-y-1/2 animate-pulse" />
-          </div>
-          <div className="mt-3 bg-black/70 backdrop-blur-xs px-3.5 py-1.5 rounded-full text-white text-xs font-semibold flex items-center gap-2">
-            {cameraActive ? (
-              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
-            ) : (
-              <Sparkles className="w-3.5 h-3.5 text-cyan-400" />
-            )}
-            <span>{scanningStatus}</span>
-          </div>
-        </div>
-      </div>
-
-      {cameraActive && zoomRange && (
-        <div className="bg-white rounded-2xl p-3.5 border border-gray-200/80 shadow-xs space-y-2">
-          <div className="flex items-center justify-between text-xs">
-            <span className="font-bold text-gray-700 flex items-center gap-1.5">
-              <ZoomIn className="w-4 h-4 text-[#0078D4]" />
-              <span>Focus Helper: Step Back &amp; Use 2x Zoom</span>
-            </span>
-            <div className="flex items-center gap-1">
-              {[1, 1.5, 2, 3]
-                .filter((z) => z >= zoomRange.min && z <= zoomRange.max)
-                .map((preset) => (
-                  <button
-                    key={preset}
-                    type="button"
-                    onClick={() => applyCameraZoom(preset)}
-                    className={`px-2 py-0.5 rounded-lg text-[11px] font-extrabold transition ${
-                      Math.abs(zoomLevel - preset) < 0.15
-                        ? 'bg-[#0078D4] text-white'
-                        : 'bg-gray-100 text-gray-600 hover:bg-gray-200'
-                    }`}
-                  >
-                    {preset}x
-                  </button>
-                ))}
-            </div>
-          </div>
-          <input
-            type="range"
-            min={zoomRange.min}
-            max={zoomRange.max}
-            step={zoomRange.step}
-            value={zoomLevel}
-            onChange={(e) => applyCameraZoom(parseFloat(e.target.value))}
-            className="w-full accent-[#0078D4] h-1.5 bg-gray-200 rounded-lg cursor-pointer"
-          />
-          <p className="text-[11px] text-gray-500">
-            Tip: Hold phone <strong>7–10 inches away</strong> at <strong>2x zoom</strong> so the
-            camera lens can focus sharply on small barcode bars.
-          </p>
-        </div>
-      )}
-
-      {/* Manual / Hardware Bluetooth Scanner Entry */}
-      <div className="bg-white rounded-2xl p-4 border border-gray-200/80 shadow-xs space-y-3">
-        <h2 className="text-xs font-bold uppercase text-gray-500 tracking-wider">
-          Handheld Scanner / UDI String / Manual Catalog #
-        </h2>
-        <form onSubmit={handleManualSubmit} className="flex gap-2">
-          <div className="relative flex-1">
-            <Barcode className="w-4 h-4 text-gray-400 absolute left-3 top-3.5" />
-            <input
-              type="text"
-              value={manualInput}
-              onChange={(e) => setManualInput(e.target.value)}
-              placeholder="e.g. 00884450468012 or PLS-1009"
-              className="w-full pl-9 pr-3 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm font-mono text-gray-800 placeholder-gray-400 focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#0078D4]"
-            />
-          </div>
-          <button
-            type="submit"
-            disabled={!manualInput.trim()}
-            className="px-4 py-2.5 bg-[#0078D4] hover:bg-[#106EBE] disabled:opacity-50 text-white rounded-xl text-xs font-bold shadow-xs transition flex items-center gap-1.5"
-          >
-            <span>Lookup</span>
-            <ArrowRight className="w-3.5 h-3.5" />
-          </button>
-        </form>
-      </div>
     </div>
   );
 };

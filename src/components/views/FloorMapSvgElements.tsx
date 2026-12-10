@@ -34,13 +34,13 @@ export const FloorMapDoorSvg: React.FC<DoorSvgProps> = ({
       data-door-id={door.id}
       className={editMode ? 'cursor-move' : 'pointer-events-none'}
     >
-      {/* Generous invisible touch hit area in Edit Mode */}
+      {/* Generous invisible touch hit area in Edit Mode (covers both in & out swing sides) */}
       {editMode && (
         <rect
           x={-halfW - 6}
-          y={-Math.max(halfW, hitPad)}
+          y={-Math.max(door.width * 0.85, hitPad)}
           width={door.width + 12}
-          height={Math.max(halfW + hitPad, hitPad * 2)}
+          height={Math.max(door.width * 0.85, hitPad) * 2}
           fill="transparent"
         />
       )}
@@ -74,30 +74,41 @@ export const FloorMapDoorSvg: React.FC<DoorSvgProps> = ({
       <line x1={-halfW} y1={-4.5} x2={-halfW} y2={4.5} stroke={strokeMain} strokeWidth={2} />
       <line x1={halfW} y1={-4.5} x2={halfW} y2={4.5} stroke={strokeMain} strokeWidth={2} />
 
-      {door.kind === 'single' && (
-        <g>
-          {/* Hinged single leaf at left jamb swinging outward (-Y) */}
-          <line
-            x1={-halfW}
-            y1={0}
-            x2={-halfW}
-            y2={-door.width * 0.78}
-            stroke={strokeMain}
-            strokeWidth={2.2}
-            strokeLinecap="round"
-          />
-          {/* Quarter-circle swing arc */}
-          <path
-            d={`M ${-halfW} ${-door.width * 0.78} A ${door.width * 0.78} ${door.width * 0.78} 0 0 1 ${
-              -halfW + door.width * 0.78
-            } 0`}
-            fill="none"
-            stroke={arcColor}
-            strokeWidth={1.1}
-            strokeDasharray="3 2"
-          />
-        </g>
-      )}
+      {door.kind === 'single' && (() => {
+        const hingeSide = door.hingeSide === 'right' ? 'right' : 'left';
+        const swingDir = door.swingDirection === 'in' ? 'in' : 'out';
+        const leafLen = door.width * 0.78;
+        const hingeX = hingeSide === 'right' ? halfW : -halfW;
+        const swingSign = swingDir === 'in' ? 1 : -1;
+        const tipY = swingSign * leafLen;
+        const closedX = hingeSide === 'right' ? halfW - leafLen : -halfW + leafLen;
+        const sweepFlag = (hingeSide === 'right') === (swingDir === 'in') ? 1 : 0;
+
+        return (
+          <g>
+            {/* Hinged single leaf on left or right jamb, swinging out (-Y) or in (+Y) */}
+            <line
+              x1={hingeX}
+              y1={0}
+              x2={hingeX}
+              y2={tipY}
+              stroke={strokeMain}
+              strokeWidth={2.2}
+              strokeLinecap="round"
+            />
+            {/* Hinge dot */}
+            <circle cx={hingeX} cy={0} r={1.8} fill={strokeMain} />
+            {/* Quarter-circle swing arc */}
+            <path
+              d={`M ${hingeX} ${tipY} A ${leafLen} ${leafLen} 0 0 ${sweepFlag} ${closedX} 0`}
+              fill="none"
+              stroke={arcColor}
+              strokeWidth={1.1}
+              strokeDasharray="3 2"
+            />
+          </g>
+        );
+      })()}
 
       {door.kind === 'double' && (
         <g>
@@ -225,6 +236,7 @@ interface FixtureSvgProps {
   editMode: boolean;
   opacity: number;
   invScale: number;
+  forceShowLabel?: boolean;
 }
 
 /**
@@ -241,6 +253,7 @@ export const FloorMapFixtureSvg: React.FC<FixtureSvgProps> = ({
   editMode,
   opacity,
   invScale,
+  forceShowLabel = false,
 }) => {
   if (opacity <= 0.02) return null;
 
@@ -261,11 +274,15 @@ export const FloorMapFixtureSvg: React.FC<FixtureSvgProps> = ({
       : { fill: '#FFFBEB', stroke: '#D97706', text: '#78350F' };
 
   const activeStroke = isSelected ? '#0F172A' : palette.stroke;
-  const fontSize = Math.max(4.8, Math.min(8.5, Math.min(fw * 0.24, fh * 0.42)));
+  const baseFontSize = Math.max(4.8, Math.min(8.5, Math.min(fw * 0.24, fh * 0.42)));
+  const fontSize = forceShowLabel
+    ? Math.max(3.6, Math.min(8.5, Math.max(baseFontSize, 6.2 * invScale)))
+    : baseFontSize;
   const cornerRadius = Math.max(0.8, Math.min(fixture.kind === 'cart' ? 4 : 2, fw / 3, fh / 3));
   const hitPadX = fw < 18 ? (18 - fw) / 2 : 0;
   const hitPadY = fh < 18 ? (18 - fh) / 2 : 0;
-  const showLabel = fw >= 14 && fh >= 10;
+  const showLabel = forceShowLabel || isSelected || (fw >= 14 && fh >= 10);
+  const labelNeedsHalo = forceShowLabel && (fw < 16 || fh < 12);
 
   return (
     <g
@@ -297,79 +314,170 @@ export const FloorMapFixtureSvg: React.FC<FixtureSvgProps> = ({
         strokeWidth={isSelected ? 1.6 : 1}
       />
 
-      {/* Distinct blueprint details by fixture type (guarded for slim 4px+ fixtures) */}
-      {fixture.kind === 'cart' && fw >= 11 && fh >= 11 && (
-        <g pointerEvents="none">
-          {/* Caster wheel dots */}
-          <circle cx={fx + 3} cy={fy + 3} r={1.2} fill={palette.stroke} />
-          <circle cx={fx + fw - 3} cy={fy + 3} r={1.2} fill={palette.stroke} />
-          <circle cx={fx + 3} cy={fy + fh - 3} r={1.2} fill={palette.stroke} />
-          <circle cx={fx + fw - 3} cy={fy + fh - 3} r={1.2} fill={palette.stroke} />
-          {/* Push handle edge */}
-          {fw >= 14 && (
-            <line
-              x1={fx + 4}
-              y1={fy - 1.5}
-              x2={fx + fw - 4}
-              y2={fy - 1.5}
-              stroke={palette.stroke}
-              strokeWidth={1.3}
-              strokeLinecap="round"
-            />
-          )}
-        </g>
-      )}
+      {/* Distinct blueprint details by fixture type & rotation (guarded for slim 4px+ fixtures) */}
+      {(() => {
+        const rot = (((fixture.rotation || 0) % 360) + 360) % 360;
+        const isVertical = rot === 90 || rot === 270;
 
-      {fixture.kind === 'rack' && fw >= 8 && fh >= 9 && (
-        <g pointerEvents="none" opacity={0.45}>
-          <line x1={fx + 2} y1={fy + fh * 0.33} x2={fx + fw - 2} y2={fy + fh * 0.33} stroke={palette.stroke} strokeWidth={0.7} />
-          <line x1={fx + 2} y1={fy + fh * 0.67} x2={fx + fw - 2} y2={fy + fh * 0.67} stroke={palette.stroke} strokeWidth={0.7} />
-        </g>
-      )}
+        if (fixture.kind === 'cart' && fw >= 11 && fh >= 11) {
+          return (
+            <g pointerEvents="none">
+              {/* Caster wheel dots */}
+              <circle cx={fx + 3} cy={fy + 3} r={1.2} fill={palette.stroke} />
+              <circle cx={fx + fw - 3} cy={fy + 3} r={1.2} fill={palette.stroke} />
+              <circle cx={fx + 3} cy={fy + fh - 3} r={1.2} fill={palette.stroke} />
+              <circle cx={fx + fw - 3} cy={fy + fh - 3} r={1.2} fill={palette.stroke} />
+              {/* Push handle edge matching 0/90/180/270 orientation */}
+              {rot === 0 && fw >= 14 && (
+                <line
+                  x1={fx + 4}
+                  y1={fy - 1.5}
+                  x2={fx + fw - 4}
+                  y2={fy - 1.5}
+                  stroke={palette.stroke}
+                  strokeWidth={1.3}
+                  strokeLinecap="round"
+                />
+              )}
+              {rot === 90 && fh >= 14 && (
+                <line
+                  x1={fx + fw + 1.5}
+                  y1={fy + 4}
+                  x2={fx + fw + 1.5}
+                  y2={fy + fh - 4}
+                  stroke={palette.stroke}
+                  strokeWidth={1.3}
+                  strokeLinecap="round"
+                />
+              )}
+              {rot === 180 && fw >= 14 && (
+                <line
+                  x1={fx + 4}
+                  y1={fy + fh + 1.5}
+                  x2={fx + fw - 4}
+                  y2={fy + fh + 1.5}
+                  stroke={palette.stroke}
+                  strokeWidth={1.3}
+                  strokeLinecap="round"
+                />
+              )}
+              {rot === 270 && fh >= 14 && (
+                <line
+                  x1={fx - 1.5}
+                  y1={fy + 4}
+                  x2={fx - 1.5}
+                  y2={fy + fh - 4}
+                  stroke={palette.stroke}
+                  strokeWidth={1.3}
+                  strokeLinecap="round"
+                />
+              )}
+            </g>
+          );
+        }
 
-      {fixture.kind === 'aisle' && fw >= 10 && fh >= 6 && (
-        <g pointerEvents="none" opacity={0.55}>
-          <line
-            x1={fx + 3}
-            y1={cy}
-            x2={fx + fw - 3}
-            y2={cy}
-            stroke={palette.stroke}
-            strokeWidth={0.9}
-            strokeDasharray="2 2"
-          />
-        </g>
-      )}
+        if (fixture.kind === 'rack' && fw >= 8 && fh >= 8) {
+          return isVertical ? (
+            <g pointerEvents="none" opacity={0.45}>
+              <line x1={fx + fw * 0.33} y1={fy + 2} x2={fx + fw * 0.33} y2={fy + fh - 2} stroke={palette.stroke} strokeWidth={0.7} />
+              <line x1={fx + fw * 0.67} y1={fy + 2} x2={fx + fw * 0.67} y2={fy + fh - 2} stroke={palette.stroke} strokeWidth={0.7} />
+            </g>
+          ) : (
+            <g pointerEvents="none" opacity={0.45}>
+              <line x1={fx + 2} y1={fy + fh * 0.33} x2={fx + fw - 2} y2={fy + fh * 0.33} stroke={palette.stroke} strokeWidth={0.7} />
+              <line x1={fx + 2} y1={fy + fh * 0.67} x2={fx + fw - 2} y2={fy + fh * 0.67} stroke={palette.stroke} strokeWidth={0.7} />
+            </g>
+          );
+        }
 
-      {fixture.kind === 'cabinet' && fw >= 8 && fh >= 6 && (
-        <g pointerEvents="none" opacity={0.55}>
-          <line x1={cx} y1={fy + 1} x2={cx} y2={fy + fh - 1} stroke={palette.stroke} strokeWidth={0.8} />
-        </g>
-      )}
+        if (fixture.kind === 'aisle' && fw >= 6 && fh >= 6) {
+          return isVertical ? (
+            <g pointerEvents="none" opacity={0.55}>
+              <line
+                x1={cx}
+                y1={fy + 3}
+                x2={cx}
+                y2={fy + fh - 3}
+                stroke={palette.stroke}
+                strokeWidth={0.9}
+                strokeDasharray="2 2"
+              />
+            </g>
+          ) : (
+            <g pointerEvents="none" opacity={0.55}>
+              <line
+                x1={fx + 3}
+                y1={cy}
+                x2={fx + fw - 3}
+                y2={cy}
+                stroke={palette.stroke}
+                strokeWidth={0.9}
+                strokeDasharray="2 2"
+              />
+            </g>
+          );
+        }
 
-      {/* Fixture label (hidden gracefully on ultra-slim bars so text never overflows) */}
+        if (fixture.kind === 'cabinet' && fw >= 6 && fh >= 6) {
+          return isVertical ? (
+            <g pointerEvents="none" opacity={0.6}>
+              <line x1={fx + 1} y1={cy} x2={fx + fw - 1} y2={cy} stroke={palette.stroke} strokeWidth={0.8} />
+              <line
+                x1={rot === 90 ? fx + fw - 1.5 : fx + 1.5}
+                y1={fy + 2}
+                x2={rot === 90 ? fx + fw - 1.5 : fx + 1.5}
+                y2={fy + fh - 2}
+                stroke={palette.stroke}
+                strokeWidth={1.1}
+              />
+            </g>
+          ) : (
+            <g pointerEvents="none" opacity={0.6}>
+              <line x1={cx} y1={fy + 1} x2={cx} y2={fy + fh - 1} stroke={palette.stroke} strokeWidth={0.8} />
+              <line
+                x1={fx + 2}
+                y1={rot === 180 ? fy + fh - 1.5 : fy + 1.5}
+                x2={fx + fw - 2}
+                y2={rot === 180 ? fy + fh - 1.5 : fy + 1.5}
+                stroke={palette.stroke}
+                strokeWidth={1.1}
+              />
+            </g>
+          );
+        }
+
+        return null;
+      })()}
+
+      {/* Fixture label (with crisp white halo when zoomed in on compact carts) */}
       {showLabel && (
         <text
           x={cx}
-          y={skuCount > 0 && fh >= 24 ? cy - 1.5 : cy + fontSize * 0.35}
+          y={skuCount > 0 && (fh >= 24 || forceShowLabel) ? cy - fontSize * 0.15 : cy + fontSize * 0.35}
           textAnchor="middle"
           fontSize={fontSize}
           fontWeight={800}
           fill={palette.text}
+          stroke={labelNeedsHalo ? '#FFFFFF' : undefined}
+          strokeWidth={labelNeedsHalo ? Math.max(0.8, fontSize * 0.26) : undefined}
+          paintOrder={labelNeedsHalo ? 'stroke fill' : undefined}
           className="pointer-events-none select-none"
         >
-          {fixture.label.length > 14 ? `${fixture.label.slice(0, 12)}…` : fixture.label}
+          {fixture.label.length > 18 ? `${fixture.label.slice(0, 16)}…` : fixture.label}
         </text>
       )}
 
-      {showLabel && skuCount > 0 && fh >= 24 && (
+      {showLabel && skuCount > 0 && (fh >= 24 || forceShowLabel) && (
         <text
           x={cx}
           y={cy + fontSize * 0.95}
           textAnchor="middle"
-          fontSize={Math.max(4.8, fontSize * 0.78)}
+          fontSize={Math.max(3.2, fontSize * 0.78)}
           fontWeight={700}
           fill={palette.stroke}
+          stroke={labelNeedsHalo ? '#FFFFFF' : undefined}
+          strokeWidth={labelNeedsHalo ? Math.max(0.6, fontSize * 0.2) : undefined}
+          paintOrder={labelNeedsHalo ? 'stroke fill' : undefined}
           className="pointer-events-none select-none"
         >
           {skuCount} SKU{skuCount === 1 ? '' : 's'}

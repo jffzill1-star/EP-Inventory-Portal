@@ -823,6 +823,22 @@ export interface PullRouteItemTarget {
   fixtureId?: string;
   fixtureLabel?: string;
   point: Point2D;
+  alternateLocationCount?: number;
+  alternateAddresses?: string[];
+}
+
+export interface AlternateRouteDot {
+  catalogNo: string;
+  mapZone: string;
+  fixtureId?: string;
+  address: string;
+  point: Point2D;
+}
+
+export interface MultiLocationCandidateGroup {
+  catalogNo: string;
+  description: string;
+  candidates: PullRouteItemTarget[];
 }
 
 export interface PullRouteStop {
@@ -847,6 +863,7 @@ export interface DoorAwareRouteResult {
   unreachableStops: UnreachablePullStop[];
   unmappedItems: { catalogNo: string; description: string }[];
   walkPathPoints: Point2D[];
+  alternateDots?: AlternateRouteDot[];
 }
 
 interface GraphNode {
@@ -1137,8 +1154,343 @@ export function computeDoorAwareRoute(params: {
     unreachableStops,
     unmappedItems,
     walkPathPoints,
+    alternateDots: [],
   };
 }
+
+/**
+ * Multi-location door-aware pull route optimizer.
+ * For each SKU with 1 or more stocked locations, dynamically chooses the most efficient
+ * reachable stop from `startArea` using the exact corridor-spine + routable-door graph,
+ * preferring stops that are closest and consolidate multiple unpicked SKUs.
+ * Non-chosen stocked locations are returned as `alternateDots` so users can see all
+ * tagged locations on the map alongside the recommended pull path.
+ */
+export function computeOptimalMultiLocationRoute(params: {
+  startArea: string;
+  zoneCoords: Record<string, EditableZoneCoord>;
+  doors: FloorMapDoor[];
+  itemGroups: MultiLocationCandidateGroup[];
+  unmappedItems: { catalogNo: string; description: string }[];
+}): DoorAwareRouteResult {
+  const { startArea, zoneCoords, doors, itemGroups, unmappedItems } = params;
+
+  const startCoord = startArea ? zoneCoords[startArea] : undefined;
+  const startCenter = startCoord ? getZoneCenter(startCoord) : { cx: 200, cy: 150 };
+  const startPoint: Point2D = { x: startCenter.cx, y: startCenter.cy };
+
+  if (!startArea || !startCoord || itemGroups.length === 0) {
+    return {
+      startPoint,
+      orderedStops: [],
+      unreachableStops: [],
+      unmappedItems,
+      walkPathPoints: [],
+      alternateDots: [],
+    };
+  }
+
+  // Build navigable graph strictly from zone internal spines + routable doors
+  const nodes = new Map<string, GraphNode>();
+  const addNode = (id: string, x: number, y: number, zone?: string) => {
+    if (!nodes.has(id)) {
+      nodes.set(id, { id, x, y, zone, edges: [] });
+    }
+    return nodes.get(id)!;
+  };
+  const connect = (aId: string, bId: string) => {
+    const a = nodes.get(aId);
+    const b = nodes.get(bId);
+    if (!a || !b || aId === bId) return;
+    const w = Math.max(1, Math.hypot(a.x - b.x, a.y - b.y));
+    a.edges.push({ to: bId, weight: w });
+    b.edges.push({ to: aId, weight: w });
+  };
+
+  interface ZoneSpineData {
+    vertices: { id: string; pt: Point2D }[];
+    attachments: { segIdx: number; t: number; nodeId: string }[];
+  }
+  const zoneSpines = new Map<string, ZoneSpineData>();
+
+  Object.entries(zoneCoords).forEach(([zoneName, coord]) => {
+    const spinePts = getZoneWalkableSpine(coord);
+    const vertices = spinePts.map((pt, idx) => {
+      const id = `spine::${zoneName}::${idx}`;
+      addNode(id, pt.x, pt.y, zoneName);
+      return { id, pt };
+    });
+    zoneSpines.set(zoneName, { vertices, attachments: [] });
+  });
+
+  const attachPointToZone = (zoneName: string, nodeId: string, pt: Point2D) => {
+    const spine = zoneSpines.get(zoneName);
+    if (!spine || spine.vertices.length === 0) return;
+
+    if (spine.vertices.length === 1) {
+      connect(nodeId, spine.vertices[0].id);
+      return;
+    }
+
+    let bestSegIdx = 0;
+    let bestProj = projectPointToSegment(pt, spine.vertices[0].pt, spine.vertices[1].pt);
+    for (let i = 1; i < spine.vertices.length - 1; i++) {
+      const candidate = projectPointToSegment(pt, spine.vertices[i].pt, spine.vertices[i + 1].pt);
+      if (candidate.dist < bestProj.dist) {
+        bestProj = candidate;
+        bestSegIdx = i;
+      }
+    }
+
+    const projId = `proj::${zoneName}::${nodeId}`;
+    addNode(projId, bestProj.pt.x, bestProj.pt.y, zoneName);
+    connect(nodeId, projId);
+    spine.attachments.push({ segIdx: bestSegIdx, t: bestProj.t, nodeId: projId });
+  };
+
+  const startNodeId = 'route::start';
+  addNode(startNodeId, startPoint.x, startPoint.y, startArea);
+  attachPointToZone(startArea, startNodeId, startPoint);
+
+  // Group all candidate targets across all SKUs by physical stop key (mapZone + fixtureId)
+  interface CandidateStopBucket {
+    key: string;
+    nodeId: string;
+    mapZone: string;
+    displayLabel: string;
+    point: Point2D;
+    candidatesByCat: Map<string, PullRouteItemTarget>;
+  }
+
+  const stopBuckets = new Map<string, CandidateStopBucket>();
+  const groupByCat = new Map<string, MultiLocationCandidateGroup>();
+
+  itemGroups.forEach((group) => {
+    const catKey = group.catalogNo.toLowerCase();
+    groupByCat.set(catKey, group);
+    group.candidates.forEach((cand) => {
+      const stopKey = `${cand.mapZone}::${cand.fixtureId || 'zone'}`;
+      let bucket = stopBuckets.get(stopKey);
+      if (!bucket) {
+        const nodeId = `stop::${stopKey}`;
+        addNode(nodeId, cand.point.x, cand.point.y, cand.mapZone);
+        attachPointToZone(cand.mapZone, nodeId, cand.point);
+        bucket = {
+          key: stopKey,
+          nodeId,
+          mapZone: cand.mapZone,
+          displayLabel: cand.fixtureLabel
+            ? `${cand.mapZone} • ${cand.fixtureLabel}`
+            : cand.mapZone,
+          point: cand.point,
+          candidatesByCat: new Map<string, PullRouteItemTarget>(),
+        };
+        stopBuckets.set(stopKey, bucket);
+      }
+      if (!bucket.candidatesByCat.has(catKey)) {
+        bucket.candidatesByCat.set(catKey, cand);
+      }
+    });
+  });
+
+  // Add ONLY routable doors & open doorways to the graph
+  doors.forEach((door) => {
+    if (!door.routable) return;
+    const { zoneA, zoneB } = detectDoorZones(door, zoneCoords);
+    if (!zoneA || !zoneB || zoneA === zoneB) return;
+    const doorNodeId = `door::${door.id}`;
+    addNode(doorNodeId, door.x, door.y);
+    attachPointToZone(zoneA, doorNodeId, { x: door.x, y: door.y });
+    attachPointToZone(zoneB, doorNodeId, { x: door.x, y: door.y });
+  });
+
+  // Stitch each zone's spine segments sequentially
+  zoneSpines.forEach((spine) => {
+    for (let segIdx = 0; segIdx < spine.vertices.length - 1; segIdx++) {
+      const segAttachments = spine.attachments
+        .filter((a) => a.segIdx === segIdx)
+        .sort((a, b) => a.t - b.t);
+      let prevId = spine.vertices[segIdx].id;
+      for (const att of segAttachments) {
+        connect(prevId, att.nodeId);
+        prevId = att.nodeId;
+      }
+      connect(prevId, spine.vertices[segIdx + 1].id);
+    }
+  });
+
+  const unpickedCats = new Set<string>(itemGroups.map((g) => g.catalogNo.toLowerCase()));
+  const chosenStopKeyByCat = new Map<string, string>();
+  const orderedStops: PullRouteStop[] = [];
+  const unreachableStops: UnreachablePullStop[] = [];
+  const walkPathPoints: Point2D[] = [];
+
+  let currentNodeId = startNodeId;
+  const bucketList = Array.from(stopBuckets.values());
+
+  while (unpickedCats.size > 0) {
+    const { dist: distMap, prev: prevMap } = runDijkstra(nodes, currentNodeId);
+
+    let bestBucket: CandidateStopBucket | null = null;
+    let bestScore = Infinity;
+    let bestRawDist = Infinity;
+
+    for (const bucket of bucketList) {
+      let coveredCount = 0;
+      bucket.candidatesByCat.forEach((_, catKey) => {
+        if (unpickedCats.has(catKey)) coveredCount += 1;
+      });
+      if (coveredCount === 0) continue;
+
+      const d = distMap.get(bucket.nodeId) ?? Infinity;
+      if (d === Infinity) continue;
+
+      // Prefer closest stop, with consolidation bonus when one stop fulfills multiple SKUs
+      const score = d / (1 + (coveredCount - 1) * 0.35);
+      if (score < bestScore - 0.01 || (Math.abs(score - bestScore) <= 0.01 && d < bestRawDist)) {
+        bestScore = score;
+        bestRawDist = d;
+        bestBucket = bucket;
+      }
+    }
+
+    if (!bestBucket) {
+      // Remaining unpicked SKUs have no reachable location from startArea
+      const unreachByStop = new Map<
+        string,
+        { mapZone: string; displayLabel: string; point: Point2D; items: PullRouteItemTarget[] }
+      >();
+
+      unpickedCats.forEach((catKey) => {
+        const group = groupByCat.get(catKey);
+        if (!group || group.candidates.length === 0) return;
+        const primary = group.candidates[0];
+        const altAddresses = Array.from(
+          new Set(
+            group.candidates
+              .slice(1)
+              .map((c) => c.address)
+              .filter((addr) => addr !== primary.address)
+          )
+        );
+        const enriched: PullRouteItemTarget = {
+          ...primary,
+          alternateLocationCount: altAddresses.length,
+          alternateAddresses: altAddresses,
+        };
+        const stopKey = `${primary.mapZone}::${primary.fixtureId || 'zone'}`;
+        chosenStopKeyByCat.set(catKey, stopKey);
+        const displayLabel = primary.fixtureLabel
+          ? `${primary.mapZone} • ${primary.fixtureLabel}`
+          : primary.mapZone;
+        const existing = unreachByStop.get(stopKey);
+        if (existing) {
+          existing.items.push(enriched);
+        } else {
+          unreachByStop.set(stopKey, {
+            mapZone: primary.mapZone,
+            displayLabel,
+            point: primary.point,
+            items: [enriched],
+          });
+        }
+      });
+
+      unreachByStop.forEach((entry) => {
+        unreachableStops.push({
+          mapZone: entry.mapZone,
+          displayLabel: entry.displayLabel,
+          point: entry.point,
+          reason: `No routable door path connecting ${startArea} to ${entry.mapZone}`,
+          items: entry.items,
+        });
+      });
+      break;
+    }
+
+    const legPoints = reconstructPath(nodes, prevMap, bestBucket.nodeId);
+    if (legPoints.length > 0) {
+      if (walkPathPoints.length > 0) {
+        walkPathPoints.push(...legPoints.slice(1));
+      } else {
+        walkPathPoints.push(...legPoints);
+      }
+    }
+
+    const pickedAtStop: PullRouteItemTarget[] = [];
+    bestBucket.candidatesByCat.forEach((cand, catKey) => {
+      if (!unpickedCats.has(catKey)) return;
+      unpickedCats.delete(catKey);
+      chosenStopKeyByCat.set(catKey, bestBucket!.key);
+      const group = groupByCat.get(catKey);
+      const altAddresses = group
+        ? Array.from(
+            new Set(
+              group.candidates
+                .map((c) => c.address)
+                .filter((addr) => addr !== cand.address)
+            )
+          )
+        : [];
+      pickedAtStop.push({
+        ...cand,
+        alternateLocationCount: altAddresses.length,
+        alternateAddresses: altAddresses,
+      });
+    });
+
+    orderedStops.push({
+      step: orderedStops.length + 1,
+      mapZone: bestBucket.mapZone,
+      displayLabel: bestBucket.displayLabel,
+      point: bestBucket.point,
+      items: pickedAtStop,
+    });
+    currentNodeId = bestBucket.nodeId;
+  }
+
+  // Build alternate dots for every non-chosen stocked location of items on the pull list
+  const alternateDots: AlternateRouteDot[] = [];
+  const seenAltKeys = new Set<string>();
+  itemGroups.forEach((group) => {
+    const catKey = group.catalogNo.toLowerCase();
+    const chosenStopKey = chosenStopKeyByCat.get(catKey);
+    group.candidates.forEach((cand) => {
+      const stopKey = `${cand.mapZone}::${cand.fixtureId || 'zone'}`;
+      if (stopKey === chosenStopKey) return;
+      const dedupeKey = `${catKey}::${stopKey}`;
+      if (seenAltKeys.has(dedupeKey)) return;
+      seenAltKeys.add(dedupeKey);
+      alternateDots.push({
+        catalogNo: cand.catalogNo,
+        mapZone: cand.mapZone,
+        fixtureId: cand.fixtureId,
+        address: cand.address,
+        point: cand.point,
+      });
+    });
+  });
+
+  return {
+    startPoint,
+    orderedStops,
+    unreachableStops,
+    unmappedItems,
+    walkPathPoints,
+    alternateDots,
+  };
+}
+
+const GENERIC_FIXTURE_LABELS = new Set([
+  'cart',
+  'rack',
+  'aisle',
+  'cabinet',
+  'shelf',
+  'bin',
+  'unit',
+  'storage',
+]);
 
 /**
  * Helper to find the best matching interior fixture (cart/rack/aisle/cabinet) for a supply location
@@ -1162,52 +1514,93 @@ export function resolveLocationOnBlueprint(params: {
 
   if (matchingZones.length === 0) return null;
 
-  // 1. Try exact fixture assetName or label match across primary room & linked Control Rooms
   if (assetLower) {
+    // 1. Strict priority: exact explicit assetName link across primary room & linked Control Rooms
     for (const [zoneName, coord] of matchingZones) {
       const fixtures = coord.fixtures || [];
-      const exact = fixtures.find(
-        (f) =>
-          (f.assetName && f.assetName.trim().toLowerCase() === assetLower) ||
-          f.label.trim().toLowerCase() === assetLower
+      const exactAsset = fixtures.find(
+        (f) => f.assetName && f.assetName.trim().toLowerCase() === assetLower
       );
-      if (exact) {
+      if (exactAsset) {
         return {
           mapZone: zoneName,
-          fixture: exact,
+          fixture: exactAsset,
           point: {
-            x: coord.x + exact.offsetX + exact.w / 2,
-            y: coord.y + exact.offsetY + exact.h / 2,
+            x: coord.x + exactAsset.offsetX + exactAsset.w / 2,
+            y: coord.y + exactAsset.offsetY + exactAsset.h / 2,
           },
         };
       }
     }
 
-    // 2. Try clean partial match (e.g., fixture label "Cart A" vs asset "Lab 2 Cart A")
+    // 2. Exact fixture label match (only for fixtures not explicitly linked to a different unit)
     for (const [zoneName, coord] of matchingZones) {
       const fixtures = coord.fixtures || [];
-      const partial = fixtures.find((f) => {
-        const fAsset = (f.assetName || '').trim().toLowerCase();
-        const fLabel = f.label.trim().toLowerCase();
-        return (
-          (fAsset && (assetLower.includes(fAsset) || fAsset.includes(assetLower))) ||
-          (fLabel && (assetLower.includes(fLabel) || fLabel.includes(assetLower)))
-        );
-      });
-      if (partial) {
+      const exactLabel = fixtures.find(
+        (f) =>
+          (!f.assetName || f.assetName.trim().toLowerCase() === assetLower) &&
+          f.label.trim().toLowerCase() === assetLower
+      );
+      if (exactLabel) {
         return {
           mapZone: zoneName,
-          fixture: partial,
+          fixture: exactLabel,
           point: {
-            x: coord.x + partial.offsetX + partial.w / 2,
-            y: coord.y + partial.offsetY + partial.h / 2,
+            x: coord.x + exactLabel.offsetX + exactLabel.w / 2,
+            y: coord.y + exactLabel.offsetY + exactLabel.h / 2,
+          },
+        };
+      }
+    }
+
+    // 3. Unambiguous partial match (reject generic words like "cart" and ambiguous multi-matches)
+    if (assetLower.length >= 5 && !GENERIC_FIXTURE_LABELS.has(assetLower)) {
+      const partialMatches: { mapZone: string; coord: EditableZoneCoord; fixture: FloorMapFixture }[] =
+        [];
+
+      for (const [zoneName, coord] of matchingZones) {
+        const fixtures = coord.fixtures || [];
+        for (const f of fixtures) {
+          const fAsset = (f.assetName || '').trim().toLowerCase();
+          const fLabel = f.label.trim().toLowerCase();
+
+          // Never steal items via partial match from a fixture explicitly linked to another unit
+          if (fAsset && fAsset !== assetLower) {
+            if (
+              fAsset.length >= 5 &&
+              !GENERIC_FIXTURE_LABELS.has(fAsset) &&
+              (assetLower.includes(fAsset) || fAsset.includes(assetLower))
+            ) {
+              partialMatches.push({ mapZone: zoneName, coord, fixture: f });
+            }
+            continue;
+          }
+
+          if (
+            fLabel.length >= 5 &&
+            !GENERIC_FIXTURE_LABELS.has(fLabel) &&
+            (assetLower.includes(fLabel) || fLabel.includes(assetLower))
+          ) {
+            partialMatches.push({ mapZone: zoneName, coord, fixture: f });
+          }
+        }
+      }
+
+      if (partialMatches.length === 1) {
+        const { mapZone, coord, fixture } = partialMatches[0];
+        return {
+          mapZone,
+          fixture,
+          point: {
+            x: coord.x + fixture.offsetX + fixture.w / 2,
+            y: coord.y + fixture.offsetY + fixture.h / 2,
           },
         };
       }
     }
   }
 
-  // 3. Fallback to primary area zone center (prefer direct name match over sub-room)
+  // 4. Fallback to primary area zone center (prefer direct name match over sub-room)
   const primaryMatch =
     matchingZones.find(([zoneName]) => zoneName.toLowerCase() === areaLower) || matchingZones[0];
   const [mapZone, coord] = primaryMatch;

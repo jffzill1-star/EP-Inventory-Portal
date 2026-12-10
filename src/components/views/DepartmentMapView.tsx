@@ -44,7 +44,7 @@ import {
   FloorMapLabelPlacement,
   FloorMapRotationDeg,
 } from '../../context/InventoryContext';
-import { searchSupplies } from '../../utils/inventoryLogic';
+import { searchSupplies, normalizeCatalogBase } from '../../utils/inventoryLogic';
 import { formatDynamicAddress } from '../../utils/locationFormatter';
 import {
   FLOOR_MAP_DOORS_META_KEY,
@@ -66,22 +66,33 @@ import {
   resolveDynamicLabelDisplay,
   detectDoorZones,
   resolveLocationOnBlueprint,
-  computeDoorAwareRoute,
+  computeOptimalMultiLocationRoute,
+  MultiLocationCandidateGroup,
   PullRouteItemTarget,
 } from '../../utils/floorMapBlueprint';
 import { FloorMapDoorSvg, FloorMapFixtureSvg } from './FloorMapSvgElements';
 import { FloorMapRoomPopout } from './FloorMapRoomPopout';
 import { BufferedNumberInput } from '../common/BufferedNumberInput';
 
+export interface FocusedMapTarget {
+  catalogNo: string;
+  description: string;
+  area: string;
+  asset: string;
+  address: string;
+}
+
 interface DepartmentMapViewProps {
   onOpenProduct: (catalogNo: string) => void;
+  focusedMapTarget?: FocusedMapTarget | null;
+  onClearFocusedMapTarget?: () => void;
 }
 
 type ResizeHandle = 'n' | 's' | 'e' | 'w' | 'nw' | 'ne' | 'sw' | 'se' | 'wall';
 type EditLayer = 'rooms' | 'doors' | 'labels' | 'fixtures';
 
 const MAX_UNDO_HISTORY = 40;
-const DOUBLE_TAP_WINDOW_MS = 340;
+const DOUBLE_TAP_WINDOW_MS = 450;
 
 function cloneFloorLayout(layout: FloorMapLayoutConfig): FloorMapLayoutConfig {
   return JSON.parse(JSON.stringify(layout)) as FloorMapLayoutConfig;
@@ -298,6 +309,8 @@ const FIXTURE_TYPE_META: {
 
 export const DepartmentMapView: React.FC<DepartmentMapViewProps> = ({
   onOpenProduct,
+  focusedMapTarget = null,
+  onClearFocusedMapTarget,
 }) => {
   const {
     supplies,
@@ -320,7 +333,9 @@ export const DepartmentMapView: React.FC<DepartmentMapViewProps> = ({
     areaName: string;
     mode: 'edit' | 'view';
   } | null>(null);
-  const [startArea, setStartArea] = useState<string>('Sterile Core');
+  const [startArea, setStartArea] = useState<string>('');
+  const [pendingPickCatalog, setPendingPickCatalog] = useState<string | null>(null);
+  const [showStartPickerModal, setShowStartPickerModal] = useState<boolean>(false);
   const [selectedZone, setSelectedZone] = useState<string | null>(null);
   const [selectedDoorId, setSelectedDoorId] = useState<string | null>(null);
   const [selectedLabelId, setSelectedLabelId] = useState<string | null>(null);
@@ -583,15 +598,60 @@ export const DepartmentMapView: React.FC<DepartmentMapViewProps> = ({
     [includeArchived, supplies, activeSupplies]
   );
 
-  const primaryLocByCat = useMemo(() => {
-    const map = new Map<string, (typeof locations)[number]>();
+  const visibleSupplyByCat = useMemo(() => {
+    const map = new Map<string, (typeof supplies)[number]>();
+    searchablePool.forEach((s) => {
+      const exact = s.catalogNo.trim().toLowerCase();
+      map.set(exact, s);
+      const base = normalizeCatalogBase(s.catalogNo);
+      if (base && !map.has(base)) {
+        map.set(base, s);
+      }
+    });
+    return map;
+  }, [searchablePool]);
+
+  const findVisibleSupply = useCallback(
+    (catalogNo: string) => {
+      const exact = catalogNo.trim().toLowerCase();
+      return (
+        visibleSupplyByCat.get(exact) ||
+        visibleSupplyByCat.get(normalizeCatalogBase(catalogNo))
+      );
+    },
+    [visibleSupplyByCat]
+  );
+
+  const allActiveLocationsByCat = useMemo(() => {
+    const map = new Map<string, (typeof locations)[number][]>();
+    const pushUnique = (key: string, loc: (typeof locations)[number]) => {
+      if (!key) return;
+      const list = map.get(key) || [];
+      if (!list.some((existing) => existing.id === loc.id)) {
+        list.push(loc);
+        map.set(key, list);
+      }
+    };
     locations.forEach((l) => {
       if (!l.active) return;
-      const key = l.catalogNo.toLowerCase();
-      if (!map.has(key)) map.set(key, l);
+      pushUnique(l.catalogNo.trim().toLowerCase(), l);
+      const base = normalizeCatalogBase(l.catalogNo);
+      if (base) pushUnique(base, l);
     });
     return map;
   }, [locations]);
+
+  const getActiveLocationsForCatalog = useCallback(
+    (catalogNo: string) => {
+      const exact = catalogNo.trim().toLowerCase();
+      return (
+        allActiveLocationsByCat.get(exact) ||
+        allActiveLocationsByCat.get(normalizeCatalogBase(catalogNo)) ||
+        []
+      );
+    },
+    [allActiveLocationsByCat]
+  );
 
   const doors: FloorMapDoor[] = useMemo(() => {
     const rawMap = floorMapLayout as Record<string, EditableZoneCoord>;
@@ -680,22 +740,31 @@ export const DepartmentMapView: React.FC<DepartmentMapViewProps> = ({
   const allZoneEntries = useMemo(() => Object.entries(zoneCoords), [zoneCoords]);
 
   const skuCountByArea = useMemo(() => {
-    const counts = new Map<string, number>();
-    activeSupplies.forEach((s) => {
-      const loc = primaryLocByCat.get(s.catalogNo.toLowerCase());
-      if (loc) {
-        counts.set(loc.area, (counts.get(loc.area) || 0) + 1);
+    const skuSets = new Map<string, Set<string>>();
+    locations.forEach((loc) => {
+      if (!loc.active) return;
+      const sup = findVisibleSupply(loc.catalogNo);
+      if (!sup) return;
+      const areaKey = loc.area.trim().toLowerCase();
+      let set = skuSets.get(areaKey);
+      if (!set) {
+        set = new Set<string>();
+        skuSets.set(areaKey, set);
       }
+      set.add(sup.catalogNo.trim().toLowerCase());
     });
+    const counts = new Map<string, number>();
+    skuSets.forEach((set, areaKey) => counts.set(areaKey, set.size));
     return counts;
-  }, [activeSupplies, primaryLocByCat]);
+  }, [locations, findVisibleSupply]);
 
-  // Count SKUs mapped to specific interior fixtures (matching assetName/label inside area or parentArea)
+  // Count unique visible SKUs mapped to specific interior fixtures across ALL active locations
   const skuCountByFixtureKey = useMemo(() => {
-    const map = new Map<string, number>();
-    activeSupplies.forEach((s) => {
-      const loc = primaryLocByCat.get(s.catalogNo.toLowerCase());
-      if (!loc) return;
+    const skuSets = new Map<string, Set<string>>();
+    locations.forEach((loc) => {
+      if (!loc.active) return;
+      const sup = findVisibleSupply(loc.catalogNo);
+      if (!sup) return;
       const resolved = resolveLocationOnBlueprint({
         area: loc.area,
         assetName: loc.asset,
@@ -703,11 +772,18 @@ export const DepartmentMapView: React.FC<DepartmentMapViewProps> = ({
       });
       if (resolved?.fixture) {
         const key = `${resolved.mapZone}::${resolved.fixture.id}`;
-        map.set(key, (map.get(key) || 0) + 1);
+        let set = skuSets.get(key);
+        if (!set) {
+          set = new Set<string>();
+          skuSets.set(key, set);
+        }
+        set.add(sup.catalogNo.trim().toLowerCase());
       }
     });
+    const map = new Map<string, number>();
+    skuSets.forEach((set, key) => map.set(key, set.size));
     return map;
-  }, [activeSupplies, primaryLocByCat, zoneCoords]);
+  }, [locations, findVisibleSupply, zoneCoords]);
 
   // Available asset/unit names per inventory area for linking interior cart/rack fixtures
   const availableAssetsForArea = useCallback(
@@ -738,49 +814,61 @@ export const DepartmentMapView: React.FC<DepartmentMapViewProps> = ({
       .slice(0, 6);
   }, [searchablePool, pickQuery, pickCatalogs]);
 
-  // Strict Door-Aware Pull Route with Exact Cart/Fixture Item Dots
+  // Dynamic Multi-Location Door-Aware Pull Route with Optimal Stop Selection & Alternate Pins
   const routePlan = useMemo(() => {
-    const itemTargets: PullRouteItemTarget[] = [];
+    const itemGroups: MultiLocationCandidateGroup[] = [];
     const unmappedItems: { catalogNo: string; description: string }[] = [];
 
     pickCatalogs.forEach((cat) => {
       const sup = supplies.find((s) => s.catalogNo.toLowerCase() === cat.toLowerCase());
       if (!sup) return;
-      const loc = primaryLocByCat.get(cat.toLowerCase());
-      if (!loc) {
+      const activeLocs = getActiveLocationsForCatalog(sup.catalogNo);
+      if (activeLocs.length === 0) {
         unmappedItems.push({ catalogNo: sup.catalogNo, description: sup.description });
         return;
       }
-      const resolved = resolveLocationOnBlueprint({
-        area: loc.area,
-        assetName: loc.asset,
-        zoneCoords,
+
+      const candidates: PullRouteItemTarget[] = [];
+      activeLocs.forEach((loc) => {
+        const resolved = resolveLocationOnBlueprint({
+          area: loc.area,
+          assetName: loc.asset,
+          zoneCoords,
+        });
+        if (!resolved) return;
+        candidates.push({
+          catalogNo: sup.catalogNo,
+          description: sup.description,
+          address: formatDynamicAddress(loc),
+          qtyOnHand: sup.quantityOnHand,
+          inventoryArea: loc.area,
+          mapZone: resolved.mapZone,
+          fixtureId: resolved.fixture?.id,
+          fixtureLabel: resolved.fixture?.label,
+          point: resolved.point,
+        });
       });
-      if (!resolved) {
+
+      if (candidates.length === 0) {
         unmappedItems.push({ catalogNo: sup.catalogNo, description: sup.description });
         return;
       }
-      itemTargets.push({
+
+      itemGroups.push({
         catalogNo: sup.catalogNo,
         description: sup.description,
-        address: formatDynamicAddress(loc),
-        qtyOnHand: sup.quantityOnHand,
-        inventoryArea: loc.area,
-        mapZone: resolved.mapZone,
-        fixtureId: resolved.fixture?.id,
-        fixtureLabel: resolved.fixture?.label,
-        point: resolved.point,
+        candidates,
       });
     });
 
-    return computeDoorAwareRoute({
+    return computeOptimalMultiLocationRoute({
       startArea,
       zoneCoords,
       doors,
-      itemTargets,
+      itemGroups,
       unmappedItems,
     });
-  }, [pickCatalogs, supplies, primaryLocByCat, zoneCoords, doors, startArea]);
+  }, [pickCatalogs, supplies, getActiveLocationsForCatalog, zoneCoords, doors, startArea]);
 
   const routePolylineString = useMemo(() => {
     if (routePlan.walkPathPoints.length < 2) return '';
@@ -799,26 +887,44 @@ export const DepartmentMapView: React.FC<DepartmentMapViewProps> = ({
         ? (coord?.fixtures || []).find((f) => f.id === selectedFixture.fixtureId) || null
         : null;
 
-    return activeSupplies
-      .map((s) => {
-        const loc = primaryLocByCat.get(s.catalogNo.toLowerCase());
-        if (!loc || loc.area.toLowerCase() !== areaLower) return null;
+    const items: {
+      locationId: string;
+      supply: (typeof supplies)[number];
+      address: string;
+      otherAddresses: string[];
+    }[] = [];
+    locations.forEach((loc) => {
+      if (!loc.active || loc.area.trim().toLowerCase() !== areaLower) return;
+      const supply = findVisibleSupply(loc.catalogNo);
+      if (!supply) return;
 
-        if (activeFixtureObj) {
-          const resolved = resolveLocationOnBlueprint({
-            area: loc.area,
-            assetName: loc.asset,
-            zoneCoords,
-          });
-          if (!resolved?.fixture || resolved.fixture.id !== activeFixtureObj.id) {
-            return null;
-          }
+      if (activeFixtureObj) {
+        const resolved = resolveLocationOnBlueprint({
+          area: loc.area,
+          assetName: loc.asset,
+          zoneCoords,
+        });
+        if (!resolved?.fixture || resolved.fixture.id !== activeFixtureObj.id) {
+          return;
         }
-        return { supply: s, address: formatDynamicAddress(loc) };
-      })
-      .filter((x): x is { supply: (typeof supplies)[number]; address: string } => x !== null)
-      .slice(0, 40);
-  }, [selectedZone, selectedFixture, zoneCoords, activeSupplies, primaryLocByCat]);
+      }
+      const siblingLocs = getActiveLocationsForCatalog(supply.catalogNo);
+      const otherAddresses = Array.from(
+        new Set(
+          siblingLocs
+            .filter((other) => other.id !== loc.id)
+            .map((other) => formatDynamicAddress(other))
+        )
+      );
+      items.push({
+        locationId: loc.id,
+        supply,
+        address: formatDynamicAddress(loc),
+        otherAddresses,
+      });
+    });
+    return items;
+  }, [selectedZone, selectedFixture, zoneCoords, locations, findVisibleSupply, getActiveLocationsForCatalog]);
 
   const fitMapToViewport = useCallback(
     (animate = false) => {
@@ -856,8 +962,8 @@ export const DepartmentMapView: React.FC<DepartmentMapViewProps> = ({
     [zoneCoords, updateCamera, animateCameraTo, cancelCameraAnimation]
   );
 
-  // View Mode single-tap: center selected room on screen and zoom cleanly to 120%
-  const focusZoneAt120 = useCallback(
+  // View Mode single-tap: smart fit-entire-room zoom so large shapes like the Outer Core U-shape stay 100% visible
+  const focusZoneInView = useCallback(
     (areaName: string) => {
       const el = viewportRef.current;
       const coord = zoneCoords[areaName];
@@ -865,7 +971,14 @@ export const DepartmentMapView: React.FC<DepartmentMapViewProps> = ({
       const rect = el.getBoundingClientRect();
       if (rect.width === 0 || rect.height === 0) return;
 
-      const targetScale = 1.2;
+      const pad = Math.max(24, Math.round(Math.min(coord.w, coord.h) * 0.08));
+      const targetScale = clampScale(
+        Math.min(
+          rect.width / Math.max(80, coord.w + pad * 2),
+          rect.height / Math.max(80, coord.h + pad * 2),
+          1.35
+        )
+      );
       const cx = coord.x + coord.w / 2;
       const cy = coord.y + coord.h / 2;
       const tx = rect.width / 2 - cx * targetScale;
@@ -874,6 +987,54 @@ export const DepartmentMapView: React.FC<DepartmentMapViewProps> = ({
     },
     [zoneCoords, animateCameraTo]
   );
+
+  const resolvedFocusedTarget = useMemo(() => {
+    if (!focusedMapTarget) return null;
+    const resolved = resolveLocationOnBlueprint({
+      area: focusedMapTarget.area,
+      assetName: focusedMapTarget.asset,
+      zoneCoords,
+    });
+    if (!resolved) return null;
+    return {
+      ...focusedMapTarget,
+      mapZone: resolved.mapZone,
+      fixtureId: resolved.fixture?.id,
+      x: resolved.point.x,
+      y: resolved.point.y,
+    };
+  }, [focusedMapTarget, zoneCoords]);
+
+  const lastFocusedKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!resolvedFocusedTarget) {
+      lastFocusedKeyRef.current = null;
+      return;
+    }
+    const key = `${resolvedFocusedTarget.catalogNo}|${resolvedFocusedTarget.area}|${resolvedFocusedTarget.asset}|${resolvedFocusedTarget.address}`;
+    if (lastFocusedKeyRef.current === key) return;
+    lastFocusedKeyRef.current = key;
+
+    setEditMode(false);
+    setSelectedZone(resolvedFocusedTarget.mapZone);
+    setSelectedDoorId(null);
+    setSelectedLabelId(null);
+    if (resolvedFocusedTarget.fixtureId) {
+      setSelectedFixture({
+        areaName: resolvedFocusedTarget.mapZone,
+        fixtureId: resolvedFocusedTarget.fixtureId,
+      });
+    } else {
+      setSelectedFixture(null);
+    }
+
+    // Wait briefly so viewportRef has measured dimensions before focusing camera
+    const timer = window.setTimeout(() => {
+      hasAutoFittedRef.current = true;
+      focusZoneInView(resolvedFocusedTarget.mapZone);
+    }, 80);
+    return () => window.clearTimeout(timer);
+  }, [resolvedFocusedTarget, focusZoneInView]);
 
   useEffect(() => {
     const el = viewportRef.current;
@@ -1123,7 +1284,11 @@ export const DepartmentMapView: React.FC<DepartmentMapViewProps> = ({
   };
 
   // Interior Fixture (Cart / Rack / Aisle / Cabinet) helpers — edited inside Full-Screen Room Pop-Out
-  const handleAddFixture = (areaName: string, kind: FloorMapFixtureKind): string | null => {
+  const handleAddFixture = (
+    areaName: string,
+    kind: FloorMapFixtureKind,
+    linkedAssetName?: string
+  ): string | null => {
     const coord = zoneCoords[areaName];
     if (!coord) return null;
     const meta = FIXTURE_TYPE_META.find((m) => m.id === kind) || FIXTURE_TYPE_META[0];
@@ -1136,11 +1301,13 @@ export const DepartmentMapView: React.FC<DepartmentMapViewProps> = ({
       4,
       Math.min(coord.h - fh - 4, snap2(8 + Math.floor(existing.length / 3) * 16))
     );
+    const cleanLinkedName = linkedAssetName?.trim() || undefined;
 
     const newFix: FloorMapFixture = {
       id: makeId('fix'),
       kind,
-      label: `${meta.label} ${sameKindCount + 1}`,
+      label: cleanLinkedName || `${meta.label} ${sameKindCount + 1}`,
+      ...(cleanLinkedName ? { assetName: cleanLinkedName } : {}),
       offsetX,
       offsetY,
       w: fw,
@@ -1610,11 +1777,11 @@ export const DepartmentMapView: React.FC<DepartmentMapViewProps> = ({
             setSelectedZone(active.tappedZone);
             setPopoutRoom({ areaName: active.tappedZone, mode: 'view' });
           } else {
-            // Single tap selects, centers room on screen, and zooms cleanly to 120%
+            // Single tap selects and fits the entire room cleanly inside the viewport
             lastRoomTapRef.current = { areaName: active.tappedZone, timestamp: now };
             setSelectedZone(active.tappedZone);
             setSelectedFixture(active.tappedFixture || null);
-            focusZoneAt120(active.tappedZone);
+            focusZoneInView(active.tappedZone);
           }
         }
       } else if (!active.tappedZone) {
@@ -1769,8 +1936,7 @@ export const DepartmentMapView: React.FC<DepartmentMapViewProps> = ({
       setSelectedFixture(null);
     }
     if (startArea === areaName) {
-      const fallback = Object.keys(zoneCoords).find((k) => k !== areaName) || 'Sterile Core';
-      setStartArea(fallback);
+      setStartArea('');
     }
   };
 
@@ -1818,8 +1984,25 @@ export const DepartmentMapView: React.FC<DepartmentMapViewProps> = ({
   };
 
   const handleAddToPickList = (catalogNo: string) => {
+    if (!startArea) {
+      setPendingPickCatalog(catalogNo);
+      setShowStartPickerModal(true);
+      setPickQuery('');
+      return;
+    }
     setPickCatalogs((prev) => (prev.includes(catalogNo) ? prev : [...prev, catalogNo]));
     setPickQuery('');
+  };
+
+  const handleConfirmStartArea = (chosenRoom: string) => {
+    setStartArea(chosenRoom);
+    if (pendingPickCatalog) {
+      setPickCatalogs((prev) =>
+        prev.includes(pendingPickCatalog) ? prev : [...prev, pendingPickCatalog]
+      );
+      setPendingPickCatalog(null);
+    }
+    setShowStartPickerModal(false);
   };
 
   const handleRemoveFromPickList = (catalogNo: string) => {
@@ -1884,6 +2067,7 @@ export const DepartmentMapView: React.FC<DepartmentMapViewProps> = ({
       x: number;
       y: number;
       reachable: boolean;
+      alternate?: boolean;
       label: string;
     }[] = [];
     routePlan.orderedStops.forEach((stop) => {
@@ -1896,6 +2080,7 @@ export const DepartmentMapView: React.FC<DepartmentMapViewProps> = ({
           x: item.point.x + Math.cos(angle) * spread,
           y: item.point.y + Math.sin(angle) * spread,
           reachable: true,
+          alternate: false,
           label: item.catalogNo,
         });
       });
@@ -1910,49 +2095,84 @@ export const DepartmentMapView: React.FC<DepartmentMapViewProps> = ({
           x: item.point.x + Math.cos(angle) * spread,
           y: item.point.y + Math.sin(angle) * spread,
           reachable: false,
+          alternate: false,
           label: item.catalogNo,
         });
+      });
+    });
+    (routePlan.alternateDots || []).forEach((alt, idx) => {
+      dots.push({
+        key: `alt_${alt.catalogNo}_${alt.mapZone}_${alt.fixtureId || idx}`,
+        mapZone: alt.mapZone,
+        x: alt.point.x,
+        y: alt.point.y,
+        reachable: true,
+        alternate: true,
+        label: alt.catalogNo,
       });
     });
     return dots;
   }, [routePlan]);
 
-  // Supplies & pull-route dots scoped to the currently open Full-Screen Room Pop-Out
+  // Supplies & pull-route dots scoped to the currently open Full-Screen Room Pop-Out (includes all visible locations)
   const popoutRoomSupplies = useMemo(() => {
     if (!popoutRoom) return [];
     const coord = zoneCoords[popoutRoom.areaName];
     if (!coord) return [];
     const effectiveInventoryArea = coord.parentArea || popoutRoom.areaName;
-    const areaLower = effectiveInventoryArea.toLowerCase();
+    const areaLower = effectiveInventoryArea.trim().toLowerCase();
 
-    return activeSupplies
-      .map((s) => {
-        const loc = primaryLocByCat.get(s.catalogNo.toLowerCase());
-        if (!loc || loc.area.toLowerCase() !== areaLower) return null;
-        const resolved = resolveLocationOnBlueprint({
-          area: loc.area,
-          assetName: loc.asset,
-          zoneCoords,
-        });
-        const fixtureId =
-          resolved?.mapZone === popoutRoom.areaName ? resolved.fixture?.id : undefined;
-        return {
-          supply: s,
-          address: formatDynamicAddress(loc),
-          fixtureId,
-        };
-      })
-      .filter(
-        (x): x is { supply: (typeof supplies)[number]; address: string; fixtureId: string | undefined } =>
-          x !== null
+    const items: {
+      locationId: string;
+      supply: (typeof supplies)[number];
+      address: string;
+      fixtureId: string | undefined;
+      otherAddresses: string[];
+    }[] = [];
+
+    locations.forEach((loc) => {
+      if (!loc.active || loc.area.trim().toLowerCase() !== areaLower) return;
+      const supply = findVisibleSupply(loc.catalogNo);
+      if (!supply) return;
+      const resolved = resolveLocationOnBlueprint({
+        area: loc.area,
+        assetName: loc.asset,
+        zoneCoords,
+      });
+      const fixtureId =
+        resolved?.mapZone === popoutRoom.areaName ? resolved.fixture?.id : undefined;
+      const siblingLocs = getActiveLocationsForCatalog(supply.catalogNo);
+      const otherAddresses = Array.from(
+        new Set(
+          siblingLocs
+            .filter((other) => other.id !== loc.id)
+            .map((other) => formatDynamicAddress(other))
+        )
       );
-  }, [popoutRoom, zoneCoords, activeSupplies, primaryLocByCat]);
+      items.push({
+        locationId: loc.id,
+        supply,
+        address: formatDynamicAddress(loc),
+        fixtureId,
+        otherAddresses,
+      });
+    });
+
+    return items;
+  }, [popoutRoom, zoneCoords, locations, findVisibleSupply, getActiveLocationsForCatalog]);
 
   const popoutRouteDots = useMemo(() => {
     if (!popoutRoom) return [];
     return allRouteDots
       .filter((d) => d.mapZone === popoutRoom.areaName)
-      .map(({ key, x, y, reachable, label }) => ({ key, x, y, reachable, label }));
+      .map(({ key, x, y, reachable, alternate, label }) => ({
+        key,
+        x,
+        y,
+        reachable,
+        alternate,
+        label,
+      }));
   }, [popoutRoom, allRouteDots]);
 
   const editLayerMeta: Record<EditLayer, { label: string; lockHint: string; mapHint: string }> = {
@@ -2580,6 +2800,72 @@ export const DepartmentMapView: React.FC<DepartmentMapViewProps> = ({
                         </div>
                       </div>
 
+                      {/* Single-Door Hinge Side (Left/Right) & Swing Direction (Out/In) */}
+                      {activeDoor.kind === 'single' && (
+                        <div className="flex items-center justify-between gap-2 flex-wrap pt-1 border-t border-blue-100/80">
+                          <div className="flex items-center gap-2">
+                            <span className="text-[10px] font-bold uppercase text-gray-500">
+                              Opens From:
+                            </span>
+                            <div className="inline-flex rounded-lg bg-gray-100 p-0.5 text-[11px] font-bold">
+                              {(['left', 'right'] as const).map((side) => {
+                                const isActive = (activeDoor.hingeSide || 'left') === side;
+                                return (
+                                  <button
+                                    key={side}
+                                    type="button"
+                                    onClick={() =>
+                                      handleUpdateDoor(activeDoor.id, { hingeSide: side }, true)
+                                    }
+                                    className={`px-2.5 py-1 rounded-md capitalize transition ${
+                                      isActive
+                                        ? 'bg-[#0078D4] text-white shadow-2xs'
+                                        : 'text-gray-600 hover:text-gray-900'
+                                    }`}
+                                  >
+                                    {side}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-2">
+                            <span className="text-[10px] font-bold uppercase text-gray-500">
+                              Swing:
+                            </span>
+                            <div className="inline-flex rounded-lg bg-gray-100 p-0.5 text-[11px] font-bold">
+                              {([
+                                { id: 'out', label: 'Swing Out' },
+                                { id: 'in', label: 'Swing In' },
+                              ] as const).map((opt) => {
+                                const isActive = (activeDoor.swingDirection || 'out') === opt.id;
+                                return (
+                                  <button
+                                    key={opt.id}
+                                    type="button"
+                                    onClick={() =>
+                                      handleUpdateDoor(
+                                        activeDoor.id,
+                                        { swingDirection: opt.id },
+                                        true
+                                      )
+                                    }
+                                    className={`px-2.5 py-1 rounded-md transition ${
+                                      isActive
+                                        ? 'bg-[#0078D4] text-white shadow-2xs'
+                                        : 'text-gray-600 hover:text-gray-900'
+                                    }`}
+                                  >
+                                    {opt.label}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        </div>
+                      )}
+
                       {/* Door Width + Connected Zones */}
                       <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 items-end">
                         <label className="space-y-1">
@@ -2896,9 +3182,9 @@ export const DepartmentMapView: React.FC<DepartmentMapViewProps> = ({
                 className="w-full pl-9 pr-3 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-xs font-medium focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#0078D4]"
               />
               {searchMatches.length > 0 && (
-                <div className="absolute left-0 right-0 top-full mt-1.5 bg-white rounded-xl shadow-2xl border border-gray-200 divide-y divide-gray-100 max-h-60 overflow-y-auto z-40">
+                <div className="absolute left-0 right-0 top-full mt-1.5 bg-white rounded-xl shadow-2xl border border-gray-200 divide-y divide-gray-100 max-h-72 overflow-y-auto z-40">
                   {searchMatches.map((item) => {
-                    const loc = primaryLocByCat.get(item.catalogNo.toLowerCase());
+                    const itemLocs = getActiveLocationsForCatalog(item.catalogNo);
                     return (
                       <button
                         key={item.catalogNo}
@@ -2906,21 +3192,39 @@ export const DepartmentMapView: React.FC<DepartmentMapViewProps> = ({
                         onClick={() => handleAddToPickList(item.catalogNo)}
                         className="w-full text-left px-3 py-2 hover:bg-blue-50 flex items-center justify-between gap-2 text-xs"
                       >
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-1.5">
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5 flex-wrap">
                             <span className="font-mono font-bold text-[#0078D4]">
                               {item.catalogNo}
                             </span>
                             {item.isArchived && (
-                              <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-slate-200 text-slate-700">
+                              <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-100 text-amber-900">
                                 Archived
                               </span>
                             )}
+                            {itemLocs.length > 1 && (
+                              <span className="text-[10px] font-extrabold px-1.5 py-0.5 rounded bg-teal-50 text-teal-800 border border-teal-200">
+                                {itemLocs.length} Locations
+                              </span>
+                            )}
                           </div>
-                          <span className="font-semibold text-gray-900">{item.description}</span>
-                          <div className="text-[10px] text-gray-500">
-                            {loc ? formatDynamicAddress(loc) : 'Unmapped location'}
-                          </div>
+                          <span className="font-semibold text-gray-900 block truncate">
+                            {item.description}
+                          </span>
+                          {itemLocs.length === 0 ? (
+                            <div className="text-[10px] text-gray-400">Unmapped location</div>
+                          ) : (
+                            <div className="flex flex-wrap gap-1 mt-1">
+                              {itemLocs.map((loc) => (
+                                <span
+                                  key={loc.id}
+                                  className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200/70 font-medium"
+                                >
+                                  {formatDynamicAddress(loc)}
+                                </span>
+                              ))}
+                            </div>
+                          )}
                         </div>
                         <Plus className="w-4 h-4 text-[#0078D4] shrink-0" />
                       </button>
@@ -2955,8 +3259,13 @@ export const DepartmentMapView: React.FC<DepartmentMapViewProps> = ({
               value={startArea}
               onChange={(e) => setStartArea(e.target.value)}
               aria-label="Route Starting Zone"
-              className="w-full px-3 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-xs font-bold text-gray-700 focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#0078D4]"
+              className={`w-full px-3 py-2.5 rounded-xl text-xs font-bold focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#0078D4] ${
+                !startArea
+                  ? 'bg-amber-50/70 border border-amber-300 text-amber-900'
+                  : 'bg-gray-50 border border-gray-200 text-gray-700'
+              }`}
             >
+              <option value="">Choose starting room...</option>
               {Object.keys(zoneCoords).map((areaName) => (
                 <option key={areaName} value={areaName}>
                   Start: {areaName}
@@ -3005,9 +3314,61 @@ export const DepartmentMapView: React.FC<DepartmentMapViewProps> = ({
           <span className="text-[11px] text-gray-500">
             {editMode
               ? editLayerMeta[editLayer].mapHint
-              : 'Single tap room to focus (120%) • Double tap room to open full-screen'}
+              : 'Single tap room to fit in view • Double tap room to open full-screen'}
           </span>
         </div>
+
+        {focusedMapTarget && (
+          <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-300 flex items-center justify-between gap-3 flex-wrap text-xs">
+            <div className="flex items-start gap-2 min-w-0 flex-1">
+              <MapPin className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+              <div className="min-w-0">
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <span className="font-extrabold text-emerald-950">Located Item:</span>
+                  <span className="font-mono font-bold text-[#0078D4]">
+                    {focusedMapTarget.catalogNo}
+                  </span>
+                  <span className="font-semibold text-gray-800 truncate">
+                    {focusedMapTarget.description}
+                  </span>
+                </div>
+                <div className="text-[11px] font-semibold text-emerald-800 mt-0.5">
+                  {focusedMapTarget.address}
+                  {!resolvedFocusedTarget && (
+                    <span className="text-amber-700 ml-2">
+                      (Room &ldquo;{focusedMapTarget.area}&rdquo; is not placed on the floor plan yet)
+                    </span>
+                  )}
+                </div>
+              </div>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              {resolvedFocusedTarget && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    setPopoutRoom({
+                      areaName: resolvedFocusedTarget.mapZone,
+                      mode: 'view',
+                    })
+                  }
+                  className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-[11px] flex items-center gap-1 transition"
+                >
+                  <LayoutGrid className="w-3.5 h-3.5" />
+                  <span>Open Room Blueprint</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => onClearFocusedMapTarget?.()}
+                aria-label="Clear located item pin"
+                className="p-1.5 rounded-lg text-emerald-800 hover:bg-emerald-100 transition"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+        )}
 
         <div className="relative w-full h-[460px] sm:h-[540px] rounded-xl border border-gray-200 bg-slate-50 overflow-hidden">
           <div
@@ -3147,7 +3508,7 @@ export const DepartmentMapView: React.FC<DepartmentMapViewProps> = ({
                 {allZoneEntries.map(([areaName, coord]) => {
                   const count = coord.parentArea
                     ? 0
-                    : skuCountByArea.get(areaName) || 0;
+                    : skuCountByArea.get(areaName.trim().toLowerCase()) || 0;
                   const placements = getZoneLabelPlacements(coord);
                   const isLabelLayerActive =
                     editMode && canCustomizeMap && editLayer === 'labels';
@@ -3292,17 +3653,25 @@ export const DepartmentMapView: React.FC<DepartmentMapViewProps> = ({
                     </g>
                   )}
 
-                {/* Individual Pull-Item Location Dots (placed directly on carts/racks or rooms) */}
+                {/* Individual Pull-Item Location Dots (optimal chosen stops + alternate stocked locations) */}
                 {!editMode &&
                   allRouteDots.map((dot) => (
                     <g key={dot.key} className="pointer-events-none">
                       <circle
                         cx={dot.x}
                         cy={dot.y}
-                        r={5.2 * Math.max(0.55, Math.min(1.15, invScale))}
-                        fill={dot.reachable ? '#0284C7' : '#D97706'}
-                        stroke="#FFFFFF"
-                        strokeWidth={1.6 * Math.max(0.55, Math.min(1.15, invScale))}
+                        r={
+                          (dot.alternate ? 4.4 : 5.2) *
+                          Math.max(0.55, Math.min(1.15, invScale))
+                        }
+                        fill={
+                          dot.alternate ? '#FFFFFF' : dot.reachable ? '#0284C7' : '#D97706'
+                        }
+                        stroke={dot.alternate ? '#0D9488' : '#FFFFFF'}
+                        strokeWidth={
+                          (dot.alternate ? 2.0 : 1.6) *
+                          Math.max(0.55, Math.min(1.15, invScale))
+                        }
                       />
                     </g>
                   ))}
@@ -3592,6 +3961,72 @@ export const DepartmentMapView: React.FC<DepartmentMapViewProps> = ({
                       </g>
                     );
                   })()}
+
+                {/* Located Item Pin Marker (jumped from Product Detail green map icon) */}
+                {!editMode && resolvedFocusedTarget && (
+                  <g
+                    transform={`translate(${resolvedFocusedTarget.x}, ${resolvedFocusedTarget.y})`}
+                    className="pointer-events-none"
+                  >
+                    {/* Soft beacon halo */}
+                    <circle
+                      cx={0}
+                      cy={0}
+                      r={16 * invScale}
+                      fill="#16A34A"
+                      fillOpacity={0.22}
+                    />
+                    <circle
+                      cx={0}
+                      cy={0}
+                      r={10 * invScale}
+                      fill="#16A34A"
+                      fillOpacity={0.35}
+                    />
+                    {/* Crisp map pin teardrop */}
+                    <path
+                      d={`M 0 0 C ${-6.5 * invScale} ${-7.5 * invScale}, ${-9.5 * invScale} ${
+                        -12 * invScale
+                      }, ${-9.5 * invScale} ${-17 * invScale} A ${9.5 * invScale} ${
+                        9.5 * invScale
+                      } 0 1 1 ${9.5 * invScale} ${-17 * invScale} C ${9.5 * invScale} ${
+                        -12 * invScale
+                      }, ${6.5 * invScale} ${-7.5 * invScale}, 0 0 Z`}
+                      fill="#16A34A"
+                      stroke="#FFFFFF"
+                      strokeWidth={1.8 * invScale}
+                    />
+                    <circle
+                      cx={0}
+                      cy={-17 * invScale}
+                      r={3.5 * invScale}
+                      fill="#FFFFFF"
+                    />
+                    {/* Floating Catalog Pill */}
+                    <g transform={`translate(0, ${-31 * invScale})`}>
+                      <rect
+                        x={-Math.max(30, resolvedFocusedTarget.catalogNo.length * 3.8 + 10) * invScale}
+                        y={-9 * invScale}
+                        width={Math.max(60, resolvedFocusedTarget.catalogNo.length * 7.6 + 20) * invScale}
+                        height={15 * invScale}
+                        rx={4 * invScale}
+                        fill="#064E3B"
+                        stroke="#FFFFFF"
+                        strokeWidth={1.1 * invScale}
+                      />
+                      <text
+                        x={0}
+                        y={1.5 * invScale}
+                        textAnchor="middle"
+                        fontSize={8.5 * invScale}
+                        fontWeight={800}
+                        fill="#FFFFFF"
+                      >
+                        {resolvedFocusedTarget.catalogNo}
+                      </text>
+                    </g>
+                  </g>
+                )}
               </g>
             </svg>
           </div>
@@ -3682,6 +4117,12 @@ export const DepartmentMapView: React.FC<DepartmentMapViewProps> = ({
                           <div className="text-[11px] text-emerald-700 font-semibold mt-0.5">
                             {item.address}
                           </div>
+                          {item.alternateAddresses && item.alternateAddresses.length > 0 && (
+                            <div className="text-[10px] text-teal-700 font-medium mt-0.5">
+                              Closest stop from {startArea} • Also stocked in:{' '}
+                              {item.alternateAddresses.join(' • ')}
+                            </div>
+                          )}
                         </div>
                         <span className="shrink-0 font-bold text-gray-700 bg-gray-100 px-2 py-0.5 rounded">
                           OH: {item.qtyOnHand}
@@ -3778,10 +4219,10 @@ export const DepartmentMapView: React.FC<DepartmentMapViewProps> = ({
               <button
                 type="button"
                 onClick={() => setPopoutRoom({ areaName: selectedZone, mode: 'view' })}
-                className="px-2.5 py-1 rounded-lg bg-blue-50 hover:bg-blue-100 text-[#0078D4] border border-blue-200 text-xs font-bold flex items-center gap-1 transition"
+                className="px-3 py-1.5 rounded-lg bg-[#0078D4] hover:bg-[#106EBE] text-white text-xs font-bold flex items-center gap-1.5 shadow-xs transition"
               >
-                <Maximize2 className="w-3 h-3" />
-                <span>Full Screen</span>
+                <Maximize2 className="w-3.5 h-3.5" />
+                <span>Open Room Blueprint</span>
               </button>
               <button
                 type="button"
@@ -3842,25 +4283,37 @@ export const DepartmentMapView: React.FC<DepartmentMapViewProps> = ({
 
           {zoneSupplies.length === 0 ? (
             <p className="text-xs text-gray-500 italic">
-              No active items mapped in{' '}
+              No {includeArchived ? '' : 'active '}items mapped in{' '}
               {activeFixtureObj ? activeFixtureObj.label : selectedZone}.
             </p>
           ) : (
             <div className="divide-y divide-gray-100 max-h-64 overflow-y-auto text-xs">
-              {zoneSupplies.map(({ supply, address }) => (
+              {zoneSupplies.map(({ locationId, supply, address, otherAddresses }) => (
                 <div
-                  key={supply.catalogNo}
+                  key={locationId}
                   className="py-2 flex items-center justify-between gap-2"
                 >
                   <div
                     onClick={() => onOpenProduct(supply.catalogNo)}
                     className="min-w-0 cursor-pointer flex-1"
                   >
-                    <span className="font-mono font-bold text-[#0078D4] mr-1.5">
-                      {supply.catalogNo}
-                    </span>
-                    <span className="font-semibold text-gray-900">{supply.description}</span>
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <span className="font-mono font-bold text-[#0078D4]">
+                        {supply.catalogNo}
+                      </span>
+                      {supply.isArchived && (
+                        <span className="text-[9px] font-extrabold uppercase px-1.5 py-0.5 rounded bg-amber-100 text-amber-900">
+                          Archived
+                        </span>
+                      )}
+                      <span className="font-semibold text-gray-900">{supply.description}</span>
+                    </div>
                     <div className="text-[11px] text-emerald-700">{address}</div>
+                    {otherAddresses.length > 0 && (
+                      <div className="text-[10px] text-teal-700 font-medium mt-0.5">
+                        Also in: {otherAddresses.join(' • ')}
+                      </div>
+                    )}
                   </div>
                   <div className="flex items-center gap-1.5 shrink-0">
                     <button
@@ -3898,6 +4351,16 @@ export const DepartmentMapView: React.FC<DepartmentMapViewProps> = ({
           skuCountByFixtureKey={skuCountByFixtureKey}
           roomSupplies={popoutRoomSupplies}
           routeDots={popoutRouteDots}
+          initialFixtureId={
+            resolvedFocusedTarget && resolvedFocusedTarget.mapZone === popoutRoom.areaName
+              ? resolvedFocusedTarget.fixtureId || null
+              : null
+          }
+          highlightedCatalogNo={
+            resolvedFocusedTarget && resolvedFocusedTarget.mapZone === popoutRoom.areaName
+              ? resolvedFocusedTarget.catalogNo
+              : null
+          }
           canUndo={undoCount > 0}
           canRedo={redoCount > 0}
           onUndo={handleUndo}
@@ -3905,6 +4368,9 @@ export const DepartmentMapView: React.FC<DepartmentMapViewProps> = ({
           onBeginFixtureGesture={beginGestureSnapshot}
           onCommitFixtureGesture={commitGestureSnapshot}
           onAddFixture={(kind) => handleAddFixture(popoutRoom.areaName, kind)}
+          onAddLinkedAsset={(assetName, kind) =>
+            handleAddFixture(popoutRoom.areaName, kind, assetName)
+          }
           onUpdateFixture={(fixtureId, updates, recordUndo) =>
             handleUpdateFixture(popoutRoom.areaName, fixtureId, updates, recordUndo)
           }
@@ -3916,6 +4382,56 @@ export const DepartmentMapView: React.FC<DepartmentMapViewProps> = ({
           onAddToPickList={handleAddToPickList}
           onClose={() => setPopoutRoom(null)}
         />
+      )}
+
+      {/* Mandatory Starting Room Picker Modal when adding first item to Pull Route */}
+      {showStartPickerModal && (
+        <div
+          className="fixed inset-0 z-[60] bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Choose Starting Location"
+        >
+          <div className="bg-white rounded-2xl shadow-2xl border border-gray-200 max-w-md w-full p-5 space-y-4">
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-extrabold text-gray-900 flex items-center gap-1.5">
+                  <Compass className="w-4 h-4 text-[#0078D4]" />
+                  <span>Where are you starting from?</span>
+                </h3>
+                <p className="text-xs text-gray-500 mt-1">
+                  Pick your current room so multi-location items automatically route to the closest
+                  pull stop{pendingPickCatalog ? ` for ${pendingPickCatalog}` : ''}.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowStartPickerModal(false);
+                  setPendingPickCatalog(null);
+                }}
+                aria-label="Cancel starting room picker"
+                className="p-1 text-gray-400 hover:text-gray-700 rounded-lg"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2 max-h-72 overflow-y-auto pr-1">
+              {Object.keys(zoneCoords).map((areaName) => (
+                <button
+                  key={areaName}
+                  type="button"
+                  onClick={() => handleConfirmStartArea(areaName)}
+                  className="px-3 py-2.5 rounded-xl bg-slate-50 hover:bg-blue-50 border border-gray-200 hover:border-[#0078D4] text-left text-xs font-bold text-gray-800 hover:text-[#0078D4] transition flex items-center justify-between gap-1"
+                >
+                  <span className="truncate">{areaName}</span>
+                  <ArrowRight className="w-3.5 h-3.5 shrink-0 opacity-60" />
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

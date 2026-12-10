@@ -2,6 +2,7 @@ import React, { useState, useMemo, useRef } from 'react';
 import { Search, Camera, ScanBarcode, X, ArrowRight } from 'lucide-react';
 import { useInventory } from '../../context/InventoryContext';
 import { searchSupplies } from '../../utils/inventoryLogic';
+import { getBackupSubStatus } from '../../utils/substituteHelpers';
 
 interface QuickSearchBarProps {
   onSelectProduct: (catalogNo: string) => void;
@@ -18,7 +19,7 @@ export const QuickSearchBar: React.FC<QuickSearchBarProps> = ({
   onOpenLabelScanner,
   activeMode,
 }) => {
-  const { supplies, locations } = useInventory();
+  const { supplies, locations, substituteLinks } = useInventory();
   const [quickQuery, setQuickQuery] = useState('');
   const [includeArchived, setIncludeArchived] = useState(false);
   const [searchFocused, setSearchFocused] = useState(false);
@@ -208,6 +209,8 @@ export const QuickSearchBar: React.FC<QuickSearchBarProps> = ({
           {searchResults.length > 0 ? (
             searchResults.map((item) => {
               const isMapped = locatedCatalogSet.has(item.catalogNo.toLowerCase());
+              const backupStatus = getBackupSubStatus(item.catalogNo, supplies, substituteLinks);
+              const primaryCat = backupStatus.primaryItems[0]?.catalogNo;
               return (
                 <button
                   key={item.catalogNo}
@@ -216,13 +219,30 @@ export const QuickSearchBar: React.FC<QuickSearchBarProps> = ({
                     e.preventDefault();
                     handleSelect(item.catalogNo);
                   }}
-                  className="w-full text-left p-3.5 hover:bg-blue-50/80 transition flex items-center justify-between gap-3 text-gray-800"
+                  className={`w-full text-left p-3.5 hover:bg-blue-50/80 transition flex items-center justify-between gap-3 text-gray-800 ${
+                    backupStatus.isBackupSub && !backupStatus.isActiveForReporting
+                      ? 'bg-slate-50/60'
+                      : ''
+                  }`}
                 >
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-2 flex-wrap">
                       <span className="font-mono text-xs font-bold text-[#0078D4] bg-blue-50 px-2 py-0.5 rounded">
                         {item.catalogNo}
                       </span>
+                      {backupStatus.isBackupSub && (
+                        <span
+                          className={`text-[10px] font-bold px-1.5 py-0.5 rounded border ${
+                            backupStatus.isActiveForReporting
+                              ? 'bg-amber-50 text-amber-800 border-amber-200'
+                              : 'bg-slate-100 text-slate-600 border-slate-200'
+                          }`}
+                        >
+                          {backupStatus.isActiveForReporting
+                            ? `Backup Sub (Active${primaryCat ? ` · ${primaryCat}` : ''})`
+                            : `Backup Sub${primaryCat ? ` → ${primaryCat}` : ''}`}
+                        </span>
+                      )}
                       {item.isArchived && (
                         <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-slate-200 text-slate-700">
                           Archived
@@ -250,7 +270,7 @@ export const QuickSearchBar: React.FC<QuickSearchBarProps> = ({
                     </p>
                   </div>
                   <div className="flex items-center gap-2 shrink-0">
-                    <span className="text-xs font-bold text-gray-700 bg-gray-100 px-2 py-1 rounded-lg">
+                    <span className="text-xs font-bold text-gray-700 bg-gray-100 px-2 py-1 rounded-lg tabular-nums">
                       Qty: {item.quantityOnHand}
                     </span>
                     <ArrowRight className="w-4 h-4 text-[#0078D4]" />

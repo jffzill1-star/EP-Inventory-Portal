@@ -12,20 +12,107 @@ import {
   Flashlight,
   RefreshCw,
   SwitchCamera,
+  ExternalLink,
 } from 'lucide-react';
-import { createWorker, Worker } from 'tesseract.js';
+import { BrowserMultiFormatReader } from '@zxing/browser';
+import { DecodeHintType, BarcodeFormat } from '@zxing/library';
+import type { Worker } from 'tesseract.js';
 import { useInventory } from '../../context/InventoryContext';
+import type { Supply } from '../../types/inventory';
 import {
   extractInfoFromOCR,
   normalizeCatalogBase,
+  resolveScannedSupply,
+  sanitizeRawBarcode,
   searchSupplies,
 } from '../../utils/inventoryLogic';
 import { QuickSearchBar } from '../common/QuickSearchBar';
+import { useSmartCamera } from '../../hooks/useSmartCamera';
+
+/**
+ * Disabled and hidden by default per user preference; flip to true if embedded iframe
+ * camera permissions ever become an issue in the future.
+ */
+const SHOW_IFRAME_OPEN_TAB_BANNER = false;
 
 interface LabelScannerViewProps {
   onProductFound: (catalogNo: string) => void;
   onOpenBarcodeScanner: () => void;
   onCancel: () => void;
+}
+
+interface LabelApiData {
+  catalogNo: string;
+  alternateCodes: string[];
+  productName: string;
+  manufacturer: string;
+  lot: string;
+  exp: string;
+}
+
+const AUTO_SNAP_STORAGE_KEY = 'ep_portal_label_autosnap_v1';
+const MAX_AUTO_CAPTURES_PER_SESSION = 10;
+const AUTO_CAPTURE_COOLDOWN_MS = 2600;
+const STEADY_TICKS_REQUIRED = 3; // ~480ms held steady
+
+function normalizeForFuzzyCode(code: string): string {
+  return normalizeCatalogBase(code)
+    .toUpperCase()
+    .replace(/[\s\-_]/g, '')
+    .replace(/O/g, '0')
+    .replace(/I/g, '1');
+}
+
+function analyzeThumbnailFrame(
+  ctx: CanvasRenderingContext2D,
+  w: number,
+  h: number
+): { signature: Uint8Array; sharpness: number; meanLuma: number } {
+  const img = ctx.getImageData(0, 0, w, h).data;
+  let edgeSum = 0;
+  let lumaSum = 0;
+  let samples = 0;
+
+  for (let y = 1; y < h - 1; y += 2) {
+    for (let x = 1; x < w - 1; x += 2) {
+      const idx = (y * w + x) * 4;
+      const l = 0.299 * img[idx] + 0.587 * img[idx + 1] + 0.114 * img[idx + 2];
+      const idxR = idx + 4;
+      const lR = 0.299 * img[idxR] + 0.587 * img[idxR + 1] + 0.114 * img[idxR + 2];
+      const idxD = idx + w * 4;
+      const lD = 0.299 * img[idxD] + 0.587 * img[idxD + 1] + 0.114 * img[idxD + 2];
+      edgeSum += Math.abs(l - lR) + Math.abs(l - lD);
+      lumaSum += l;
+      samples += 1;
+    }
+  }
+
+  const sig = new Uint8Array(64);
+  const cellW = Math.floor(w / 8);
+  const cellH = Math.floor(h / 8);
+  for (let gy = 0; gy < 8; gy++) {
+    for (let gx = 0; gx < 8; gx++) {
+      const px = Math.min(w - 1, gx * cellW + Math.floor(cellW / 2));
+      const py = Math.min(h - 1, gy * cellH + Math.floor(cellH / 2));
+      const idx = (py * w + px) * 4;
+      sig[gy * 8 + gx] = Math.round(0.299 * img[idx] + 0.587 * img[idx + 1] + 0.114 * img[idx + 2]);
+    }
+  }
+
+  return {
+    signature: sig,
+    sharpness: samples > 0 ? edgeSum / samples : 0,
+    meanLuma: samples > 0 ? lumaSum / samples : 0,
+  };
+}
+
+function signatureDiff(a: Uint8Array | null, b: Uint8Array): number {
+  if (!a || a.length !== b.length) return 999;
+  let sum = 0;
+  for (let i = 0; i < a.length; i++) {
+    sum += Math.abs(a[i] - b[i]);
+  }
+  return sum / a.length;
 }
 
 export const LabelScannerView: React.FC<LabelScannerViewProps> = ({
@@ -34,162 +121,70 @@ export const LabelScannerView: React.FC<LabelScannerViewProps> = ({
   onCancel,
 }) => {
   const { supplies } = useInventory();
+  const suppliesRef = useRef(supplies);
+  suppliesRef.current = supplies;
 
-  const videoRef = useRef<HTMLVideoElement | null>(null);
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const streamRef = useRef<MediaStream | null>(null);
-  const workerRef = useRef<Worker | null>(null);
-  const isProcessingFrameRef = useRef(false);
+  const captureCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const thumbCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const workerRef = useRef<Worker | null>(null);
+  const zxingReaderRef = useRef<BrowserMultiFormatReader | null>(null);
 
-  const [cameraReady, setCameraReady] = useState(false);
-  const [cameraError, setCameraError] = useState<string | null>(null);
-  const [videoDevices, setVideoDevices] = useState<MediaDeviceInfo[]>([]);
-  const [selectedDeviceId, setSelectedDeviceId] = useState<string>('');
-  const [ocrEngineReady, setOcrEngineReady] = useState(false);
-  const [autoScanActive, setAutoScanActive] = useState(true);
+  const isScanningRef = useRef(false);
+  const hasAutoOpenedRef = useRef(false);
+  const lastCaptureTimeRef = useRef(0);
+  const lastScannedSigRef = useRef<Uint8Array | null>(null);
+  const prevThumbSigRef = useRef<Uint8Array | null>(null);
+  const steadyTickCountRef = useRef(0);
+  const autoScanCountRef = useRef(0);
+
+  const [autoScanActive, setAutoScanActive] = useState<boolean>(() => {
+    try {
+      const saved = window.localStorage.getItem(AUTO_SNAP_STORAGE_KEY);
+      return saved === null ? true : saved === 'true';
+    } catch {
+      return true;
+    }
+  });
+  const [autoSnapPausedForCap, setAutoSnapPausedForCap] = useState(false);
+  const [steadyProgress, setSteadyProgress] = useState(0);
+  const [shutterFlash, setShutterFlash] = useState(false);
   const [isReadingFrame, setIsReadingFrame] = useState(false);
-  const [torchSupported, setTorchSupported] = useState(false);
-  const [torchOn, setTorchOn] = useState(false);
+  const [statusMessage, setStatusMessage] = useState('Hold full label inside square frame...');
 
   const [extractedRef, setExtractedRef] = useState('');
   const [extractedName, setExtractedName] = useState('');
   const [extractedLot, setExtractedLot] = useState('');
-  const [rawOcrSnippet, setRawOcrSnippet] = useState('');
-  const [matchedCatalogNo, setMatchedCatalogNo] = useState<string | null>(null);
-  const [statusMessage, setStatusMessage] = useState<string>(
-    'Initializing camera & text reader...'
-  );
+  const [extractedExp, setExtractedExp] = useState('');
+  const [matchedSupply, setMatchedSupply] = useState<Supply | null>(null);
+  const [candidateMatches, setCandidateMatches] = useState<Supply[]>([]);
+  const [noMatchHint, setNoMatchHint] = useState<string | null>(null);
 
-  const matchExtractedAgainstCatalog = useCallback(
-    (refCandidate?: string, nameCandidate?: string, rawText?: string) => {
-      const normalizeForFuzzyCode = (code: string) =>
-        normalizeCatalogBase(code)
-          .toUpperCase()
-          .replace(/[\s\-_]/g, '')
-          .replace(/O/g, '0')
-          .replace(/I/g, '1');
-
-      if (refCandidate) {
-        const cleanRef = refCandidate.trim();
-        const baseRef = normalizeCatalogBase(cleanRef).toLowerCase();
-        const compactRef = baseRef.replace(/[\s\-_]/g, '');
-        const fuzzyRef = normalizeForFuzzyCode(cleanRef);
-
-        const directMatch = supplies.find((s) => {
-          const sCat = s.catalogNo.trim();
-          const sBase = normalizeCatalogBase(sCat).toLowerCase();
-          return (
-            sCat.toLowerCase() === cleanRef.toLowerCase() ||
-            sBase === baseRef ||
-            (compactRef.length >= 4 && sBase.replace(/[\s\-_]/g, '') === compactRef) ||
-            (fuzzyRef.length >= 5 && normalizeForFuzzyCode(sCat) === fuzzyRef)
-          );
-        });
-
-        if (directMatch) {
-          return directMatch;
-        }
-      }
-
-      if (rawText) {
-        const tokens = rawText
-          .toUpperCase()
-          .split(/[^A-Z0-9\-_/]+/)
-          .filter((t) => t.length >= 4 && t.length <= 24);
-
-        for (const tok of tokens) {
-          const baseTok = normalizeCatalogBase(tok).toLowerCase();
-          const fuzzyTok = normalizeForFuzzyCode(tok);
-
-          const found = supplies.find(
-            (s) =>
-              s.catalogNo.toLowerCase() === tok.toLowerCase() ||
-              normalizeCatalogBase(s.catalogNo).toLowerCase() === baseTok ||
-              (fuzzyTok.length >= 5 && normalizeForFuzzyCode(s.catalogNo) === fuzzyTok)
-          );
-          if (found) return found;
-        }
-      }
-
-      if (nameCandidate && nameCandidate.trim().length >= 5) {
-        const matches = searchSupplies(supplies, nameCandidate.trim());
-        if (matches.length === 1) {
-          return matches[0];
-        }
-      }
-
-      return undefined;
-    },
-    [supplies]
-  );
-
-  const applyOcrTextResult = useCallback(
-    (rawText: string) => {
-      const cleanedRaw = rawText.trim();
-      if (!cleanedRaw) return false;
-
-      setRawOcrSnippet(cleanedRaw.replace(/\s+/g, ' ').slice(0, 160));
-      const parsed = extractInfoFromOCR(cleanedRaw);
-      const matched = matchExtractedAgainstCatalog(
-        parsed.catalogNo,
-        parsed.suggestedName,
-        cleanedRaw
-      );
-
-      if (matched) {
-        setMatchedCatalogNo(matched.catalogNo);
-        setExtractedRef(matched.catalogNo);
-        setExtractedName(matched.description);
-        if (parsed.lot) setExtractedLot(parsed.lot);
-        setStatusMessage(`Matched Catalog Item: ${matched.catalogNo}`);
-        setAutoScanActive(false);
-        return true;
-      }
-
-      if (parsed.catalogNo) {
-        setExtractedRef(parsed.catalogNo);
-        setStatusMessage(`Captured REF: ${parsed.catalogNo} (verify below)`);
-      }
-      if (parsed.suggestedName) {
-        setExtractedName(parsed.suggestedName);
-      }
-      if (parsed.lot) {
-        setExtractedLot(parsed.lot);
-      }
-      return false;
-    },
-    [matchExtractedAgainstCatalog]
-  );
+  const {
+    videoRef,
+    cameraReady,
+    cameraError,
+    isInIframe,
+    rearLenses,
+    digitalZoomScale,
+    torchSupported,
+    torchOn,
+    focusIndicator,
+    lensSwitchNotice,
+    switchToNextLens,
+    toggleTorch,
+    restartCamera,
+    captureCroppedCanvas,
+    viewfinderGestureProps,
+  } = useSmartCamera({
+    storageKey: 'ep_portal_label_lens_v1',
+    initialZoom: 1.0,
+    idealWidth: 1920,
+    idealHeight: 1080,
+  });
 
   useEffect(() => {
-    let mounted = true;
-    let workerInstance: Worker | null = null;
-
-    const initWorker = async () => {
-      try {
-        workerInstance = await createWorker('eng');
-        if (!mounted) {
-          await workerInstance.terminate();
-          return;
-        }
-        workerRef.current = workerInstance;
-        setOcrEngineReady(true);
-        setStatusMessage('Hold full label inside square frame...');
-      } catch (err) {
-        console.error('Tesseract worker init failed:', err);
-        if (mounted) {
-          setCameraError(
-            'Local text engine failed to initialize. Check network connection on first load or enter REF manually below.'
-          );
-        }
-      }
-    };
-
-    initWorker();
-
     return () => {
-      mounted = false;
       if (workerRef.current) {
         workerRef.current.terminate().catch(() => {});
         workerRef.current = null;
@@ -197,206 +192,532 @@ export const LabelScannerView: React.FC<LabelScannerViewProps> = ({
     };
   }, []);
 
-  const startCamera = useCallback(async (preferredDeviceId?: string) => {
-    setCameraError(null);
-    try {
-      if (streamRef.current) {
-        streamRef.current.getTracks().forEach((t) => t.stop());
-      }
+  const toggleAutoRead = () => {
+    setMatchedSupply(null);
+    hasAutoOpenedRef.current = false;
+    lastScannedSigRef.current = null;
+    autoScanCountRef.current = 0;
 
-      const videoConstraints: MediaTrackConstraints = preferredDeviceId
-        ? {
-            deviceId: { exact: preferredDeviceId },
-            width: { ideal: 1920 },
-            height: { ideal: 1920 },
-          }
-        : {
-            facingMode: { ideal: 'environment' },
-            width: { ideal: 1920 },
-            height: { ideal: 1920 },
-          };
-
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: videoConstraints,
-        audio: false,
-      });
-
-      streamRef.current = stream;
-
-      if (navigator.mediaDevices?.enumerateDevices) {
-        const allDevices = await navigator.mediaDevices.enumerateDevices();
-        const cams = allDevices.filter((d) => d.kind === 'videoinput');
-        setVideoDevices(cams);
-
-        const activeTrack = stream.getVideoTracks()[0];
-        const activeId = activeTrack?.getSettings?.().deviceId;
-        if (activeId) {
-          setSelectedDeviceId(activeId);
-        }
-      }
-
-      const track = stream.getVideoTracks()[0];
-      if (track) {
-        const capabilities = (track.getCapabilities?.() || {}) as {
-          torch?: boolean;
-          focusMode?: string[];
-        };
-        setTorchSupported(Boolean(capabilities.torch));
-        if (capabilities.focusMode?.includes('continuous')) {
-          track
-            .applyConstraints({
-              advanced: [{ focusMode: 'continuous' } as MediaTrackConstraintSet],
-            })
-            .catch(() => {});
-        }
-      }
-
-      if (videoRef.current) {
-        videoRef.current.srcObject = stream;
-        await videoRef.current.play();
-        setCameraReady(true);
-      }
-    } catch (err) {
-      console.error('Camera access error:', err);
-      setCameraReady(false);
-      setCameraError(
-        'Unable to access live camera. Please grant camera permissions in your browser settings or upload a photo below.'
-      );
-    }
-  }, []);
-
-  useEffect(() => {
-    startCamera();
-    return () => {
-      if (streamRef.current) {
-        streamRef.current.getTracks().forEach((t) => t.stop());
-        streamRef.current = null;
-      }
-    };
-  }, [startCamera]);
-
-  const handleSwitchCamera = () => {
-    if (videoDevices.length < 2) return;
-    const currentIdx = videoDevices.findIndex((d) => d.deviceId === selectedDeviceId);
-    const nextIdx = (currentIdx + 1) % videoDevices.length;
-    const nextDevice = videoDevices[nextIdx];
-    if (nextDevice) {
-      setTorchOn(false);
-      startCamera(nextDevice.deviceId);
-    }
-  };
-
-  const handleToggleTorch = async () => {
-    const track = streamRef.current?.getVideoTracks()[0];
-    if (!track) return;
-    const nextState = !torchOn;
-    try {
-      await track.applyConstraints({
-        advanced: [{ torch: nextState } as MediaTrackConstraintSet],
-      });
-      setTorchOn(nextState);
-    } catch {
-      // Ignore if device rejects torch constraint
-    }
-  };
-
-  const captureAndReadFrame = useCallback(async () => {
-    if (
-      isProcessingFrameRef.current ||
-      !videoRef.current ||
-      !canvasRef.current ||
-      !workerRef.current ||
-      videoRef.current.readyState < 2
-    ) {
+    if (autoSnapPausedForCap) {
+      setAutoSnapPausedForCap(false);
+      setAutoScanActive(true);
+      setStatusMessage('Hold full label inside square frame...');
       return;
     }
 
-    const video = videoRef.current;
-    const canvas = canvasRef.current;
-    const vw = video.videoWidth;
-    const vh = video.videoHeight;
-    if (!vw || !vh) return;
+    setAutoScanActive((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem(AUTO_SNAP_STORAGE_KEY, String(next));
+      } catch {
+        // ignore
+      }
+      setStatusMessage(
+        next ? 'Hold full label inside square frame...' : 'Auto-read paused — tap Capture Frame Now'
+      );
+      return next;
+    });
+  };
 
-    isProcessingFrameRef.current = true;
-    setIsReadingFrame(true);
+  const findCatalogMatches = useCallback(
+    (params: {
+      catalogNo?: string;
+      alternateCodes?: string[];
+      productName?: string;
+      rawText?: string;
+    }): { exactMatch: Supply | null; candidates: Supply[] } => {
+      const allSupplies = suppliesRef.current;
 
-    try {
-      const cropW = Math.floor(vw * 0.88);
-      const cropH = Math.floor(vh * 0.78);
-      const cropX = Math.floor((vw - cropW) / 2);
-      const cropY = Math.floor((vh - cropH) / 2);
+      const codeList = [params.catalogNo, ...(params.alternateCodes || [])]
+        .map((c) => (c || '').trim())
+        .filter((c) => c.length >= 3);
 
-      canvas.width = cropW;
-      canvas.height = cropH;
+      for (const code of codeList) {
+        const udiMatch = resolveScannedSupply(allSupplies, code);
+        if (udiMatch.supply) {
+          return { exactMatch: udiMatch.supply, candidates: [udiMatch.supply] };
+        }
 
-      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+        const base = normalizeCatalogBase(code).toLowerCase();
+        const compact = base.replace(/[\s\-_]/g, '');
+        const fuzzy = normalizeForFuzzyCode(code);
+
+        const direct = allSupplies.find((s) => {
+          const sCat = s.catalogNo.trim();
+          const sBase = normalizeCatalogBase(sCat).toLowerCase();
+          return (
+            sCat.toLowerCase() === code.toLowerCase() ||
+            sBase === base ||
+            (compact.length >= 4 && sBase.replace(/[\s\-_]/g, '') === compact) ||
+            (fuzzy.length >= 5 && normalizeForFuzzyCode(sCat) === fuzzy)
+          );
+        });
+
+        if (direct) {
+          return { exactMatch: direct, candidates: [direct] };
+        }
+      }
+
+      if (params.rawText) {
+        const tokens = params.rawText
+          .toUpperCase()
+          .split(/[^A-Z0-9\-_/]+/)
+          .filter((t) => t.length >= 4 && t.length <= 24);
+
+        for (const tok of tokens) {
+          const baseTok = normalizeCatalogBase(tok).toLowerCase();
+          const fuzzyTok = normalizeForFuzzyCode(tok);
+          const found = allSupplies.find(
+            (s) =>
+              s.catalogNo.toLowerCase() === tok.toLowerCase() ||
+              normalizeCatalogBase(s.catalogNo).toLowerCase() === baseTok ||
+              (fuzzyTok.length >= 5 && normalizeForFuzzyCode(s.catalogNo) === fuzzyTok)
+          );
+          if (found) {
+            return { exactMatch: found, candidates: [found] };
+          }
+        }
+      }
+
+      const candidateMap = new Map<string, Supply>();
+      for (const code of codeList) {
+        for (const hit of searchSupplies(allSupplies, code).slice(0, 6)) {
+          candidateMap.set(hit.catalogNo, hit);
+        }
+      }
+      if (params.productName && params.productName.trim().length >= 4) {
+        const nameHits = searchSupplies(allSupplies, params.productName.trim()).slice(0, 6);
+        if (nameHits.length === 1 && candidateMap.size === 0) {
+          return { exactMatch: nameHits[0], candidates: [nameHits[0]] };
+        }
+        for (const hit of nameHits) {
+          candidateMap.set(hit.catalogNo, hit);
+        }
+      }
+
+      return {
+        exactMatch: null,
+        candidates: Array.from(candidateMap.values()).slice(0, 6),
+      };
+    },
+    []
+  );
+
+  const confirmAndAutoOpenMatch = useCallback(
+    (supply: Supply) => {
+      if (hasAutoOpenedRef.current) return;
+      hasAutoOpenedRef.current = true;
+      navigator.vibrate?.(50);
+      setMatchedSupply(supply);
+      setCandidateMatches([]);
+      setNoMatchHint(null);
+      setExtractedRef(supply.catalogNo);
+      setExtractedName(supply.description);
+      setStatusMessage(`Matched Catalog Item: ${supply.catalogNo}`);
+
+      window.setTimeout(() => {
+        onProductFound(supply.catalogNo);
+      }, 320);
+    },
+    [onProductFound]
+  );
+
+  const tryInstantBarcodeOnCanvas = useCallback(
+    async (canvas: HTMLCanvasElement): Promise<string | null> => {
+      if ('BarcodeDetector' in window && window.BarcodeDetector) {
+        try {
+          const detector = new window.BarcodeDetector({
+            formats: [
+              'code_128',
+              'code_39',
+              'ean_13',
+              'ean_8',
+              'upc_a',
+              'upc_e',
+              'data_matrix',
+              'qr_code',
+            ],
+          });
+          const detected = await detector.detect(canvas);
+          if (detected.length > 0 && detected[0].rawValue) {
+            return detected[0].rawValue;
+          }
+        } catch {
+          // Fall through to ZXing check
+        }
+      }
+
+      try {
+        if (!zxingReaderRef.current) {
+          const hints = new Map();
+          hints.set(DecodeHintType.POSSIBLE_FORMATS, [
+            BarcodeFormat.CODE_128,
+            BarcodeFormat.DATA_MATRIX,
+            BarcodeFormat.CODE_39,
+            BarcodeFormat.EAN_13,
+            BarcodeFormat.UPC_A,
+            BarcodeFormat.QR_CODE,
+          ]);
+          zxingReaderRef.current = new BrowserMultiFormatReader(hints);
+        }
+        const res = zxingReaderRef.current.decodeFromCanvas(canvas);
+        const text = res?.getText?.();
+        if (text) return text;
+      } catch {
+        // No barcode visible in this label frame — continue to AI / OCR reader
+      }
+
+      return null;
+    },
+    []
+  );
+
+  const runLocalOcrFallback = useCallback(async (canvas: HTMLCanvasElement): Promise<string> => {
+    if (!workerRef.current) {
+      setStatusMessage('Loading offline text reader...');
+      const { createWorker } = await import('tesseract.js');
+      workerRef.current = await createWorker('eng');
+    }
+
+    const ocrCanvas = document.createElement('canvas');
+    const scale = Math.min(1, 800 / Math.max(canvas.width, canvas.height));
+    const w = Math.max(64, Math.round(canvas.width * scale));
+    const h = Math.max(64, Math.round(canvas.height * scale));
+    ocrCanvas.width = w;
+    ocrCanvas.height = h;
+
+    const ctx = ocrCanvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) return '';
+    ctx.drawImage(canvas, 0, 0, w, h);
+
+    const imgData = ctx.getImageData(0, 0, w, h);
+    const data = imgData.data;
+    const contrast = 1.45;
+    const intercept = 128 * (1 - contrast);
+    for (let i = 0; i < data.length; i += 4) {
+      const gray = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+      const boosted = Math.min(255, Math.max(0, gray * contrast + intercept));
+      data[i] = boosted;
+      data[i + 1] = boosted;
+      data[i + 2] = boosted;
+    }
+    ctx.putImageData(imgData, 0, 0);
+
+    const {
+      data: { text },
+    } = await workerRef.current.recognize(ocrCanvas);
+    return (text || '').trim();
+  }, []);
+
+  const processCapturedCanvas = useCallback(
+    async (canvas: HTMLCanvasElement, sourceSig: Uint8Array | null, isAutoTrigger: boolean) => {
+      if (isScanningRef.current || hasAutoOpenedRef.current) return;
+
+      isScanningRef.current = true;
+      lastCaptureTimeRef.current = Date.now();
+      if (sourceSig) lastScannedSigRef.current = sourceSig;
+      if (isAutoTrigger) {
+        autoScanCountRef.current += 1;
+        if (autoScanCountRef.current >= MAX_AUTO_CAPTURES_PER_SESSION) {
+          setAutoSnapPausedForCap(true);
+        }
+      }
+
+      setIsReadingFrame(true);
+      setNoMatchHint(null);
+      setShutterFlash(true);
+      window.setTimeout(() => setShutterFlash(false), 160);
+
+      try {
+        // Tier 0: Instant zero-cost barcode check
+        setStatusMessage('Reading label...');
+        const barcodeRaw = await tryInstantBarcodeOnCanvas(canvas);
+        if (barcodeRaw) {
+          const cleanBarcode = sanitizeRawBarcode(barcodeRaw);
+          if (cleanBarcode) {
+            const resolved = resolveScannedSupply(suppliesRef.current, cleanBarcode);
+            if (resolved.supply) {
+              confirmAndAutoOpenMatch(resolved.supply);
+              return;
+            }
+          }
+        }
+
+        // Tier 1: Fast free-tier server AI reader (/api/scan-label)
+        let usedFallbackOcr = false;
+        let aiData: LabelApiData | null = null;
+
+        if (navigator.onLine) {
+          try {
+            const jpegDataUrl = canvas.toDataURL('image/jpeg', 0.82);
+            const res = await fetch('/api/scan-label', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                imageBase64: jpegDataUrl,
+                mimeType: 'image/jpeg',
+              }),
+            });
+
+            if (res.ok) {
+              const json = (await res.json()) as {
+                ok?: boolean;
+                fallbackToLocalOcr?: boolean;
+                data?: LabelApiData;
+              };
+              if (json.ok && json.data) {
+                aiData = json.data;
+              } else if (json.fallbackToLocalOcr) {
+                usedFallbackOcr = true;
+              }
+            } else {
+              usedFallbackOcr = true;
+            }
+          } catch {
+            usedFallbackOcr = true;
+          }
+        } else {
+          usedFallbackOcr = true;
+        }
+
+        if (aiData) {
+          if (aiData.catalogNo) setExtractedRef(aiData.catalogNo);
+          if (aiData.productName) setExtractedName(aiData.productName);
+          if (aiData.lot) setExtractedLot(aiData.lot);
+          if (aiData.exp) setExtractedExp(aiData.exp);
+
+          const { exactMatch, candidates } = findCatalogMatches({
+            catalogNo: aiData.catalogNo,
+            alternateCodes: aiData.alternateCodes,
+            productName: aiData.productName,
+          });
+
+          if (exactMatch) {
+            confirmAndAutoOpenMatch(exactMatch);
+            return;
+          }
+
+          if (candidates.length > 0) {
+            setCandidateMatches(candidates);
+            setStatusMessage('Tap the matching item below');
+            return;
+          }
+
+          if (aiData.catalogNo || aiData.productName) {
+            setCandidateMatches([]);
+            setNoMatchHint(
+              `Captured "${aiData.catalogNo || aiData.productName}" — verify or edit below.`
+            );
+            setStatusMessage(
+              aiData.catalogNo
+                ? `Captured REF: ${aiData.catalogNo} (verify below)`
+                : 'Label read — verify below'
+            );
+            return;
+          }
+
+          setStatusMessage('Hold full label inside square frame...');
+          return;
+        }
+
+        // Tier 2: Offline / quota fallback to local Tesseract OCR
+        if (usedFallbackOcr) {
+          setStatusMessage('Reading label offline...');
+          const rawOcr = await runLocalOcrFallback(canvas);
+          if (rawOcr) {
+            const parsed = extractInfoFromOCR(rawOcr);
+            if (parsed.catalogNo) setExtractedRef(parsed.catalogNo);
+            if (parsed.suggestedName) setExtractedName(parsed.suggestedName);
+            if (parsed.lot) setExtractedLot(parsed.lot);
+
+            const { exactMatch, candidates } = findCatalogMatches({
+              catalogNo: parsed.catalogNo,
+              productName: parsed.suggestedName,
+              rawText: rawOcr,
+            });
+
+            if (exactMatch) {
+              confirmAndAutoOpenMatch(exactMatch);
+              return;
+            }
+
+            if (candidates.length > 0) {
+              setCandidateMatches(candidates);
+              setStatusMessage('Tap the matching item below');
+              return;
+            }
+
+            if (parsed.catalogNo) {
+              setNoMatchHint(`Captured REF "${parsed.catalogNo}" — verify or edit below.`);
+              setStatusMessage(`Captured REF: ${parsed.catalogNo} (verify below)`);
+              return;
+            }
+          }
+          setStatusMessage('Hold full label inside square frame...');
+        }
+      } catch (err) {
+        console.warn('Label capture error:', err);
+        setStatusMessage('Tap Capture Frame Now to retry');
+      } finally {
+        isScanningRef.current = false;
+        setIsReadingFrame(false);
+        setSteadyProgress(0);
+        steadyTickCountRef.current = 0;
+      }
+    },
+    [confirmAndAutoOpenMatch, findCatalogMatches, runLocalOcrFallback, tryInstantBarcodeOnCanvas]
+  );
+
+  const captureAndReadFrame = useCallback(() => {
+    const canvas = captureCanvasRef.current;
+    if (!canvas || !cameraReady || isScanningRef.current) return;
+    const captured = captureCroppedCanvas(canvas, 0.88, 0.78, 900);
+    if (!captured) return;
+    setAutoSnapPausedForCap(false);
+    void processCapturedCanvas(canvas, prevThumbSigRef.current, false);
+  }, [cameraReady, captureCroppedCanvas, processCapturedCanvas]);
+
+  // Steady-hold auto-snap monitor (quota-safe: checks sharpness, stillness, duplicate frame, cooldown)
+  useEffect(() => {
+    if (
+      !cameraReady ||
+      cameraError ||
+      !autoScanActive ||
+      autoSnapPausedForCap ||
+      matchedSupply
+    ) {
+      setSteadyProgress(0);
+      steadyTickCountRef.current = 0;
+      return;
+    }
+
+    const timer = window.setInterval(() => {
+      if (isScanningRef.current || hasAutoOpenedRef.current) return;
+      if (Date.now() - lastCaptureTimeRef.current < AUTO_CAPTURE_COOLDOWN_MS) {
+        setSteadyProgress(0);
+        steadyTickCountRef.current = 0;
+        return;
+      }
+
+      const thumbCanvas = thumbCanvasRef.current;
+      const captureCanvas = captureCanvasRef.current;
+      if (!thumbCanvas || !captureCanvas) return;
+
+      const drawn = captureCroppedCanvas(thumbCanvas, 0.84, 0.72, 160);
+      if (!drawn) return;
+
+      const ctx = thumbCanvas.getContext('2d', { willReadFrequently: true });
       if (!ctx) return;
 
-      ctx.drawImage(video, cropX, cropY, cropW, cropH, 0, 0, cropW, cropH);
+      const { signature, sharpness, meanLuma } = analyzeThumbnailFrame(
+        ctx,
+        drawn.width,
+        drawn.height
+      );
 
-      const imgData = ctx.getImageData(0, 0, cropW, cropH);
-      const data = imgData.data;
-      const contrast = 1.4;
-      const intercept = 128 * (1 - contrast);
-
-      for (let i = 0; i < data.length; i += 4) {
-        const gray = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
-        const boosted = Math.min(255, Math.max(0, gray * contrast + intercept));
-        data[i] = boosted;
-        data[i + 1] = boosted;
-        data[i + 2] = boosted;
+      if (meanLuma < 28 || sharpness < 10.5) {
+        prevThumbSigRef.current = signature;
+        steadyTickCountRef.current = 0;
+        setSteadyProgress(0);
+        return;
       }
-      ctx.putImageData(imgData, 0, 0);
 
-      const {
-        data: { text },
-      } = await workerRef.current.recognize(canvas);
-
-      if (text && text.trim()) {
-        applyOcrTextResult(text);
+      if (lastScannedSigRef.current && signatureDiff(lastScannedSigRef.current, signature) < 11) {
+        prevThumbSigRef.current = signature;
+        steadyTickCountRef.current = 0;
+        setSteadyProgress(0);
+        return;
       }
-    } catch (err) {
-      console.warn('Frame capture error:', err);
-    } finally {
-      isProcessingFrameRef.current = false;
-      setIsReadingFrame(false);
-    }
-  }, [applyOcrTextResult]);
 
-  useEffect(() => {
-    if (!cameraReady || !ocrEngineReady || !autoScanActive) return;
+      const frameDelta = signatureDiff(prevThumbSigRef.current, signature);
+      prevThumbSigRef.current = signature;
 
-    const intervalId = window.setInterval(() => {
-      captureAndReadFrame();
-    }, 1100);
+      if (frameDelta < 9.5) {
+        steadyTickCountRef.current += 1;
+        const pct = Math.min(
+          100,
+          Math.round((steadyTickCountRef.current / STEADY_TICKS_REQUIRED) * 100)
+        );
+        setSteadyProgress(pct);
+        if (steadyTickCountRef.current === 1) {
+          setStatusMessage('Hold steady...');
+        }
 
-    return () => window.clearInterval(intervalId);
-  }, [cameraReady, ocrEngineReady, autoScanActive, captureAndReadFrame]);
+        if (steadyTickCountRef.current >= STEADY_TICKS_REQUIRED) {
+          const captured = captureCroppedCanvas(captureCanvas, 0.88, 0.78, 900);
+          if (captured) {
+            void processCapturedCanvas(captureCanvas, signature, true);
+          }
+        }
+      } else {
+        steadyTickCountRef.current = 0;
+        setSteadyProgress(0);
+        setStatusMessage('Hold full label inside square frame...');
+      }
+    }, 160);
+
+    return () => window.clearInterval(timer);
+  }, [
+    autoScanActive,
+    autoSnapPausedForCap,
+    cameraError,
+    cameraReady,
+    captureCroppedCanvas,
+    matchedSupply,
+    processCapturedCanvas,
+  ]);
 
   const handleImageFileFallback = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (!file || !workerRef.current) return;
+    e.target.value = '';
+    if (!file || !captureCanvasRef.current) return;
 
-    setAutoScanActive(false);
-    setIsReadingFrame(true);
-    setStatusMessage('Reading uploaded label image...');
-
+    const imgUrl = URL.createObjectURL(file);
     try {
-      const {
-        data: { text },
-      } = await workerRef.current.recognize(file);
-      applyOcrTextResult(text || '');
+      const img = new Image();
+      await new Promise<void>((resolve, reject) => {
+        img.onload = () => resolve();
+        img.onerror = () => reject(new Error('Invalid image'));
+        img.src = imgUrl;
+      });
+
+      const canvas = captureCanvasRef.current;
+      const scale = Math.min(1, 900 / Math.max(img.naturalWidth || 1, img.naturalHeight || 1));
+      canvas.width = Math.max(64, Math.round(img.naturalWidth * scale));
+      canvas.height = Math.max(64, Math.round(img.naturalHeight * scale));
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+      if (ctx) {
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        await processCapturedCanvas(canvas, null, false);
+      }
     } catch {
-      setCameraError('Unable to read text from uploaded image.');
+      setStatusMessage('Unable to read text from uploaded image.');
     } finally {
-      setIsReadingFrame(false);
-      e.target.value = '';
+      URL.revokeObjectURL(imgUrl);
     }
   };
 
-  const handleLookup = () => {
-    const target = (matchedCatalogNo || extractedRef).trim();
+  const handleLookup = (e?: React.FormEvent) => {
+    e?.preventDefault();
+    const target = (matchedSupply?.catalogNo || extractedRef).trim();
     if (!target) return;
+
+    const { exactMatch, candidates } = findCatalogMatches({
+      catalogNo: target,
+      productName: extractedName,
+    });
+    if (exactMatch) {
+      onProductFound(exactMatch.catalogNo);
+      return;
+    }
+    if (candidates.length === 1) {
+      onProductFound(candidates[0].catalogNo);
+      return;
+    }
+    if (candidates.length > 1) {
+      setCandidateMatches(candidates);
+      return;
+    }
     onProductFound(target);
   };
 
@@ -408,7 +729,7 @@ export const LabelScannerView: React.FC<LabelScannerViewProps> = ({
         activeMode="label"
       />
 
-      {/* View Header */}
+      {/* Classic View Header */}
       <div className="flex items-center justify-between">
         <div>
           <h1 className="text-lg font-bold text-gray-900 flex items-center gap-2">
@@ -428,42 +749,87 @@ export const LabelScannerView: React.FC<LabelScannerViewProps> = ({
         </button>
       </div>
 
-      {/* Live Camera Viewport Card */}
+      {/* Live Camera Viewport Card (Classic layout + taller portrait window + pinch-to-zoom) */}
       <div className="bg-white rounded-3xl overflow-hidden border border-gray-200/90 shadow-md">
-        <div className="relative bg-black aspect-[3/4] sm:aspect-[4/3] w-full overflow-hidden">
+        <div
+          {...viewfinderGestureProps}
+          className="relative bg-black aspect-[3/4] sm:aspect-[4/3] min-h-[380px] sm:min-h-[420px] w-full overflow-hidden select-none touch-none cursor-pointer"
+          title="Tap to focus or pinch with two fingers to zoom"
+        >
           <video
             ref={videoRef}
             playsInline
             muted
-            className="w-full h-full object-cover"
+            autoPlay
+            style={
+              digitalZoomScale > 1.01
+                ? { transform: `scale(${digitalZoomScale})`, transformOrigin: 'center center' }
+                : undefined
+            }
+            className={`w-full h-full object-cover transition-opacity duration-200 ${
+              cameraReady && !cameraError ? 'opacity-100' : 'opacity-0'
+            }`}
           />
 
-          <canvas ref={canvasRef} className="hidden" />
+          <canvas ref={captureCanvasRef} className="hidden" />
+          <canvas ref={thumbCanvasRef} className="hidden" />
 
-          {cameraReady && (
+          {shutterFlash && (
+            <div className="absolute inset-0 bg-white/40 pointer-events-none z-30 transition-opacity" />
+          )}
+
+          {focusIndicator && (
+            <div
+              key={focusIndicator.id}
+              style={{ left: `${focusIndicator.xPct}%`, top: `${focusIndicator.yPct}%` }}
+              className="absolute -translate-x-1/2 -translate-y-1/2 w-14 h-14 rounded-2xl border-2 border-emerald-400 shadow-[0_0_18px_rgba(52,211,153,0.7)] pointer-events-none animate-ping z-20"
+            />
+          )}
+
+          {cameraReady && !cameraError && (
             <div className="absolute inset-0 pointer-events-none flex items-center justify-center pt-6 pb-2">
-              <div className="w-[88%] h-[78%] rounded-2xl border-2 border-indigo-400/90 shadow-[0_0_0_9999px_rgba(0,0,0,0.45)] relative flex flex-col justify-between p-2.5">
+              <div
+                className={`w-[88%] h-[78%] rounded-2xl border-2 shadow-[0_0_0_9999px_rgba(0,0,0,0.45)] relative flex flex-col justify-between p-2.5 transition-colors duration-150 ${
+                  matchedSupply
+                    ? 'border-emerald-400'
+                    : steadyProgress > 0
+                    ? 'border-emerald-400/90'
+                    : 'border-indigo-400/90'
+                }`}
+              >
                 <span className="absolute -top-0.5 -left-0.5 w-6 h-6 border-t-4 border-l-4 border-white rounded-tl-xl" />
                 <span className="absolute -top-0.5 -right-0.5 w-6 h-6 border-t-4 border-r-4 border-white rounded-tr-xl" />
                 <span className="absolute -bottom-0.5 -left-0.5 w-6 h-6 border-b-4 border-l-4 border-white rounded-bl-xl" />
                 <span className="absolute -bottom-0.5 -right-0.5 w-6 h-6 border-b-4 border-r-4 border-white rounded-br-xl" />
 
-                <div className="self-center">
+                <div className="self-center flex flex-col items-center gap-1.5">
                   <span className="bg-black/60 text-white text-[10px] font-bold px-2.5 py-0.5 rounded-full backdrop-blur-xs">
-                    {matchedCatalogNo
-                      ? `Locked: ${matchedCatalogNo}`
+                    {matchedSupply
+                      ? `Locked: ${matchedSupply.catalogNo}`
                       : 'Fit entire label inside frame'}
                   </span>
+                  {steadyProgress > 0 && !isReadingFrame && !matchedSupply && (
+                    <div className="w-28 h-1 bg-black/50 rounded-full overflow-hidden">
+                      <div
+                        style={{ width: `${steadyProgress}%` }}
+                        className="h-full bg-emerald-400 transition-all duration-150 rounded-full"
+                      />
+                    </div>
+                  )}
                 </div>
               </div>
             </div>
           )}
 
-          <div className="absolute top-2.5 left-3 right-3 flex items-center justify-between gap-2">
+          {/* Classic Top Status Pill + Compact Round Lens & Flashlight Buttons */}
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="absolute top-2.5 left-3 right-3 flex items-center justify-between gap-2 z-20"
+          >
             <span className="px-3 py-1 rounded-full bg-black/75 text-white text-[11px] font-semibold backdrop-blur-xs flex items-center gap-1.5 truncate">
-              {isReadingFrame || !ocrEngineReady ? (
+              {isReadingFrame ? (
                 <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-400 shrink-0" />
-              ) : matchedCatalogNo ? (
+              ) : matchedSupply ? (
                 <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
               ) : (
                 <Camera className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
@@ -472,11 +838,11 @@ export const LabelScannerView: React.FC<LabelScannerViewProps> = ({
             </span>
 
             <div className="flex items-center gap-1.5 shrink-0">
-              {videoDevices.length > 1 && (
+              {rearLenses.length > 1 && (
                 <button
                   type="button"
-                  onClick={handleSwitchCamera}
-                  className="p-2 rounded-full bg-black/70 text-white hover:bg-black/90 backdrop-blur-xs transition"
+                  onClick={switchToNextLens}
+                  className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-full bg-black/70 text-white hover:bg-black/90 backdrop-blur-xs transition"
                   title="Switch Camera Lens"
                 >
                   <SwitchCamera className="w-4 h-4" />
@@ -486,8 +852,8 @@ export const LabelScannerView: React.FC<LabelScannerViewProps> = ({
               {torchSupported && (
                 <button
                   type="button"
-                  onClick={handleToggleTorch}
-                  className={`p-2 rounded-full backdrop-blur-xs transition ${
+                  onClick={toggleTorch}
+                  className={`min-h-[44px] min-w-[44px] flex items-center justify-center rounded-full backdrop-blur-xs transition ${
                     torchOn
                       ? 'bg-amber-400 text-gray-900'
                       : 'bg-black/70 text-white hover:bg-black/90'
@@ -499,19 +865,22 @@ export const LabelScannerView: React.FC<LabelScannerViewProps> = ({
               )}
             </div>
           </div>
+
+          {lensSwitchNotice && (
+            <div className="absolute bottom-3 left-1/2 -translate-x-1/2 z-20 px-3 py-1 rounded-full bg-indigo-600/90 text-white text-[11px] font-bold shadow-md backdrop-blur-xs pointer-events-none">
+              {lensSwitchNotice}
+            </div>
+          )}
         </div>
 
-        {/* Dedicated Camera Action Bar BELOW the Viewfinder */}
+        {/* Classic Compact Action Bar BELOW the Viewfinder */}
         <div className="px-4 py-3 bg-slate-900 flex items-center justify-center gap-2.5 flex-wrap">
           <button
             type="button"
-            onClick={() => {
-              setMatchedCatalogNo(null);
-              setAutoScanActive((prev) => !prev);
-            }}
-            className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-white text-xs font-bold flex items-center gap-1.5 border border-slate-700"
+            onClick={toggleAutoRead}
+            className="min-h-[44px] px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-white text-xs font-bold flex items-center gap-1.5 border border-slate-700"
           >
-            {autoScanActive ? (
+            {autoScanActive && !autoSnapPausedForCap ? (
               <>
                 <Pause className="w-3.5 h-3.5 text-amber-400" />
                 <span>Pause Auto-Read</span>
@@ -526,13 +895,11 @@ export const LabelScannerView: React.FC<LabelScannerViewProps> = ({
 
           <button
             type="button"
-            disabled={!cameraReady || !ocrEngineReady || isReadingFrame}
+            disabled={!cameraReady || isReadingFrame}
             onClick={captureAndReadFrame}
-            className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-xs font-bold shadow-md flex items-center gap-1.5"
+            className="min-h-[44px] px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-xs font-bold shadow-md flex items-center gap-1.5"
           >
-            <RefreshCw
-              className={`w-3.5 h-3.5 ${isReadingFrame ? 'animate-spin' : ''}`}
-            />
+            <RefreshCw className={`w-3.5 h-3.5 ${isReadingFrame ? 'animate-spin' : ''}`} />
             <span>Capture Frame Now</span>
           </button>
 
@@ -546,7 +913,7 @@ export const LabelScannerView: React.FC<LabelScannerViewProps> = ({
           <button
             type="button"
             onClick={() => fileInputRef.current?.click()}
-            className="px-3 py-2 rounded-xl bg-white/10 hover:bg-white/20 text-white text-xs font-bold flex items-center gap-1.5 border border-white/15"
+            className="min-h-[44px] px-3 py-2 rounded-xl bg-white/10 hover:bg-white/20 text-white text-xs font-bold flex items-center gap-1.5 border border-white/15"
             title="Fallback: upload saved photo"
           >
             <Upload className="w-3.5 h-3.5" />
@@ -561,7 +928,7 @@ export const LabelScannerView: React.FC<LabelScannerViewProps> = ({
               <p>{cameraError}</p>
               <button
                 type="button"
-                onClick={() => startCamera()}
+                onClick={restartCamera}
                 className="mt-1.5 text-indigo-700 font-bold underline"
               >
                 Retry Camera Access
@@ -571,8 +938,8 @@ export const LabelScannerView: React.FC<LabelScannerViewProps> = ({
         )}
 
         {/* Extracted & Matched Result Box */}
-        <div className="p-5 space-y-3.5">
-          {matchedCatalogNo && (
+        <form onSubmit={handleLookup} className="p-5 space-y-3.5">
+          {matchedSupply && (
             <div className="p-3.5 rounded-2xl bg-emerald-50 border border-emerald-200 flex items-center justify-between gap-3">
               <div className="min-w-0">
                 <div className="text-[11px] font-extrabold uppercase tracking-wider text-emerald-700 flex items-center gap-1">
@@ -580,17 +947,15 @@ export const LabelScannerView: React.FC<LabelScannerViewProps> = ({
                   <span>Catalog Match Found</span>
                 </div>
                 <div className="font-mono text-sm font-black text-gray-900 mt-0.5">
-                  {matchedCatalogNo}
+                  {matchedSupply.catalogNo}
                 </div>
-                <div className="text-xs text-gray-700 truncate">
-                  {extractedName}
-                </div>
+                <div className="text-xs text-gray-700 truncate">{matchedSupply.description}</div>
               </div>
 
               <button
                 type="button"
-                onClick={() => onProductFound(matchedCatalogNo)}
-                className="px-4 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-xl text-xs shadow-xs shrink-0 flex items-center gap-1.5"
+                onClick={() => onProductFound(matchedSupply.catalogNo)}
+                className="min-h-[44px] px-4 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-xl text-xs shadow-xs shrink-0 flex items-center gap-1.5"
               >
                 <span>Open Item</span>
                 <ArrowRight className="w-4 h-4" />
@@ -598,10 +963,35 @@ export const LabelScannerView: React.FC<LabelScannerViewProps> = ({
             </div>
           )}
 
-          {rawOcrSnippet && (
-            <div className="px-3 py-2 rounded-xl bg-gray-50 border border-gray-200/80 text-[11px] font-mono text-gray-500 truncate">
-              <span className="font-bold text-gray-700">Captured Text: </span>
-              {rawOcrSnippet}
+          {!matchedSupply && candidateMatches.length > 0 && (
+            <div className="space-y-1.5">
+              <p className="text-xs font-bold text-gray-700">
+                Matching Items ({candidateMatches.length}) — tap to open:
+              </p>
+              <div className="divide-y divide-gray-100 rounded-xl border border-indigo-200 overflow-hidden bg-white">
+                {candidateMatches.map((item) => (
+                  <button
+                    key={item.catalogNo}
+                    type="button"
+                    onClick={() => onProductFound(item.catalogNo)}
+                    className="w-full min-h-[52px] px-3.5 py-2.5 text-left hover:bg-indigo-50 transition flex items-center justify-between gap-2"
+                  >
+                    <div className="min-w-0">
+                      <div className="font-mono font-bold text-xs text-[#0078D4]">
+                        {item.catalogNo}
+                      </div>
+                      <div className="text-xs text-gray-800 truncate">{item.description}</div>
+                    </div>
+                    <ArrowRight className="w-4 h-4 text-indigo-600 shrink-0" />
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {noMatchHint && (
+            <div className="px-3 py-2 rounded-xl bg-amber-50 border border-amber-200/80 text-xs text-amber-900">
+              {noMatchHint}
             </div>
           )}
 
@@ -615,7 +1005,7 @@ export const LabelScannerView: React.FC<LabelScannerViewProps> = ({
                 value={extractedRef}
                 onChange={(e) => {
                   setExtractedRef(e.target.value);
-                  setMatchedCatalogNo(null);
+                  setMatchedSupply(null);
                 }}
                 placeholder="e.g. AFR-00001"
                 className="w-full px-3 py-2 bg-gray-50 border border-gray-200 rounded-xl text-sm font-mono font-bold text-indigo-900 focus:bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
@@ -636,24 +1026,50 @@ export const LabelScannerView: React.FC<LabelScannerViewProps> = ({
             </div>
           </div>
 
-          {extractedLot && (
-            <div className="text-xs text-gray-500">
-              <span className="font-semibold text-gray-700">Lot Number:</span>{' '}
-              {extractedLot}
+          {(extractedLot || extractedExp) && (
+            <div className="flex items-center gap-4 text-xs text-gray-500 flex-wrap">
+              {extractedLot && (
+                <span>
+                  <span className="font-semibold text-gray-700">Lot Number:</span> {extractedLot}
+                </span>
+              )}
+              {extractedExp && (
+                <span>
+                  <span className="font-semibold text-gray-700">Exp:</span> {extractedExp}
+                </span>
+              )}
             </div>
           )}
 
           <button
-            type="button"
-            onClick={handleLookup}
-            disabled={!extractedRef.trim() && !matchedCatalogNo}
-            className="w-full py-3 bg-[#0078D4] hover:bg-[#106EBE] disabled:opacity-50 text-white font-bold rounded-xl text-sm shadow-md transition flex items-center justify-center gap-2"
+            type="submit"
+            disabled={!extractedRef.trim() && !extractedName.trim() && !matchedSupply}
+            className="w-full min-h-[48px] py-3 bg-[#0078D4] hover:bg-[#106EBE] disabled:opacity-50 text-white font-bold rounded-xl text-sm shadow-md transition flex items-center justify-center gap-2"
           >
             <span>Lookup Storage Location</span>
             <ArrowRight className="w-4 h-4" />
           </button>
-        </div>
+        </form>
       </div>
+
+      {/* Disabled & hidden by default via SHOW_IFRAME_OPEN_TAB_BANNER; kept intact for future use */}
+      {SHOW_IFRAME_OPEN_TAB_BANNER && (isInIframe || cameraError) && (
+        <div className="p-3.5 rounded-2xl bg-blue-50 border border-blue-200 flex items-center justify-between gap-3 text-xs">
+          <p className="text-blue-900 font-medium">
+            Embedded preview frames often block camera permissions. Open in a full tab for live
+            scanning.
+          </p>
+          <a
+            href={window.location.href}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="shrink-0 min-h-[44px] px-3.5 bg-[#0078D4] hover:bg-[#106EBE] text-white font-bold rounded-xl flex items-center gap-1 shadow-xs"
+          >
+            <span>Open Tab</span>
+            <ExternalLink className="w-3.5 h-3.5" />
+          </a>
+        </div>
+      )}
     </div>
   );
 };

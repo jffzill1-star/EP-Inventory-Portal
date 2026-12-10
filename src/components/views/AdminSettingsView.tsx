@@ -32,6 +32,7 @@ import {
 import { useInventory, HierarchyCategory } from '../../context/InventoryContext';
 import { useAuth } from '../../context/AuthContext';
 import { UserRoleManager } from '../admin/UserRoleManager';
+import { LocationAuditRecoveryPanel } from '../admin/LocationAuditRecoveryPanel';
 import { ActivityDetailModal } from '../common/ActivityDetailModal';
 import { DEFAULT_ASSET_TYPES } from '../../utils/inventoryLogic';
 import { inspectSmartFiles } from '../../utils/qsightAnalyticsParsers';
@@ -44,7 +45,7 @@ import {
   AuditLogEntry,
 } from '../../types/inventory';
 
-type AdminSectionPill = 'dropzone' | 'reviews' | 'hierarchy' | 'staff';
+type AdminSectionPill = 'dropzone' | 'reviews' | 'hierarchy' | 'audit' | 'staff';
 
 interface AdminSettingsViewProps {
   onOpenProduct?: (catalogNo: string) => void;
@@ -116,6 +117,7 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
     exportFullSnapshotJSON,
     importFullSnapshotJSON,
     bulkEnrichFromGudid,
+    localRecoveryItems,
     isSyncing,
   } = useInventory();
 
@@ -361,6 +363,16 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
   const validStagedCount = stagedPreviews.filter((p) => p.kind !== 'unknown').length;
   const usagePacingSkuCount = Object.keys(analyticsState.usagePacing || {}).length;
 
+  const activeMappedCatalogSet = new Set(
+    locations.filter((l) => l.active).map((l) => l.catalogNo.trim().toLowerCase())
+  );
+  const archivedMappedCount = supplies.filter(
+    (s) => Boolean(s.isArchived) && activeMappedCatalogSet.has(s.catalogNo.trim().toLowerCase())
+  ).length;
+  const localRecoveryBadgeCount =
+    (localRecoveryItems?.locations.length || 0) + (localRecoveryItems?.assets.length || 0);
+  const auditAttentionCount = archivedMappedCount + localRecoveryBadgeCount;
+
   const menuPills: {
     id: AdminSectionPill;
     label: string;
@@ -384,6 +396,12 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
       id: 'hierarchy',
       label: 'Location Hierarchy',
       icon: Layers,
+    },
+    {
+      id: 'audit',
+      label: 'Audit & Recovery',
+      icon: History,
+      badge: auditAttentionCount,
     },
     {
       id: 'staff',
@@ -416,7 +434,7 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
           </span>
         </div>
 
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2">
           {visiblePills.map((pill) => {
             const Icon = pill.icon;
             const active = activePill === pill.id;
@@ -1498,7 +1516,12 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
         </div>
       )}
 
-      {/* PILL 4: STAFF ACCESS */}
+      {/* PILL 4: AUDIT & RECOVERY */}
+      {activePill === 'audit' && (
+        <LocationAuditRecoveryPanel onOpenProduct={onOpenProduct} />
+      )}
+
+      {/* PILL 5: STAFF ACCESS */}
       {activePill === 'staff' && isAdmin && (
         <div className="space-y-5">
           {canPreviewRoles && (
